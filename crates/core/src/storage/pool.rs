@@ -87,17 +87,13 @@ impl Pool {
         // the clean path (which creates `.sqlite`) is never misclassified.
         let residue = working_path.exists();
 
-        // A previous recovery may have moved a damaged DB aside and then
-        // crashed before deleting it. The `.age` is the intact copy.
-        if encrypted_path.exists() {
-            remove_quarantined_plaintext(data_dir);
-        }
-
         // Decrypt .age → .sqlite if needed. A stale WAL from a discarded
         // plaintext must not be replayed onto the freshly decrypted file.
         if encrypted_path.exists() && !working_path.exists() {
             remove_wal_sidecars(&working_path)?;
             decrypt_db(&encrypted_path, &working_path, &passphrase)?;
+            // The encrypted copy decrypted. Older damaged files are redundant.
+            remove_quarantined_plaintext(data_dir);
         }
 
         // SQLite treats a zero-byte file as a new empty database, so
@@ -129,7 +125,12 @@ impl Pool {
         let mut reencrypt_residue = false;
         if residue && !restored {
             match quick_check_ok(&conn) {
-                Ok(true) => reencrypt_residue = true,
+                Ok(true) => {
+                    reencrypt_residue = true;
+                    // The live file checked out, so a damaged copy set aside
+                    // by an earlier failed restore is no longer the only copy.
+                    remove_quarantined_plaintext(data_dir);
+                }
                 Ok(false) if encrypted_path.exists() => {
                     drop(conn);
                     conn = restore_from_encrypted(&working_path, &encrypted_path, &passphrase)?;
@@ -559,8 +560,8 @@ fn restore_from_encrypted(
     let moved = quarantine_plaintext(working)?;
     let decrypted = decrypt_db(encrypted, working, passphrase);
     if decrypted.is_ok() {
-        // The `.age` decrypted. The damaged copy is not a backup; drop it
-        // so a readable database does not stay on disk.
+        // The `.age` decrypted. Drop the damaged copy now that it is not the
+        // only remaining data. A failed decrypt leaves it in place.
         for path in &moved {
             if let Err(e) = remove_file_retry(path) {
                 tracing::warn!(
@@ -668,6 +669,19 @@ fn encrypt_db(plaintext: &Path, encrypted: &Path, passphrase: &Zeroizing<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quarantine_files(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|ent| ent.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.contains(".corrupt-") && !name.ends_with(".age")
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
 
     fn dir_has_plaintext_quarantine(dir: &Path) -> bool {
         std::fs::read_dir(dir).unwrap().any(|ent| {
@@ -1148,6 +1162,48 @@ mod tests {
         assert_eq!(std::fs::read(&age_path).unwrap(), good_age);
         assert!(!dir_has_plaintext_quarantine(tmp.path()));
         pool.close().unwrap();
+    }
+
+    #[test]
+    fn failed_age_decrypt_keeps_quarantined_plaintext() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = Seed::generate().unwrap();
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        pool.with_mut(|c| {
+            c.execute(
+                "INSERT INTO seen_messages (sender, message_id, seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&[0xAFu8; 32][..], &[0x07u8; 16][..], 101i64],
+            )
+            .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            Ok(())
+        })
+        .unwrap();
+        let mut live = std::fs::read(tmp.path().join("skattr.sqlite")).unwrap();
+        pool.close().unwrap();
+
+        let age_path = tmp.path().join("skattr.sqlite.age");
+        let mut age = std::fs::read(&age_path).unwrap();
+        age.truncate(age.len().saturating_sub(32));
+        std::fs::write(&age_path, &age).unwrap();
+        live.truncate(live.len() / 2);
+        std::fs::write(tmp.path().join("skattr.sqlite"), &live).unwrap();
+
+        assert!(Pool::open(tmp.path(), &seed).is_err());
+        let kept = quarantine_files(tmp.path());
+        assert!(
+            !kept.is_empty(),
+            "failed restore must keep the damaged database"
+        );
+        let before: Vec<_> = kept.iter().map(|p| std::fs::read(p).unwrap()).collect();
+
+        assert!(Pool::open(tmp.path(), &seed).is_err());
+        let after = quarantine_files(tmp.path());
+        assert_eq!(kept, after, "a later open must not delete the damaged copy");
+        for (path, bytes) in kept.iter().zip(before) {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
     }
 
     #[test]
