@@ -24,6 +24,17 @@ use crate::transport::tor::{TorConfig, TorRuntime};
 /// reconcile via a full `refresh` command on resubscribe.
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
+fn open_pool(data_dir: &Path, seed: &crate::identity::Seed) -> Result<Arc<crate::storage::Pool>> {
+    let opened = crate::storage::Pool::open(data_dir, seed)?;
+    if let crate::storage::pool::Recovery::FromOlderCopy { quarantine } = &opened.recovery {
+        tracing::warn!(
+            quarantine = %quarantine.display(),
+            "storage restored from the last encrypted copy; damaged database kept encrypted"
+        );
+    }
+    Ok(Arc::new(opened.pool))
+}
+
 /// Published readiness of the daemon: onion address + bound IPC path.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Ready {
@@ -146,7 +157,7 @@ impl Daemon {
         let (_vault4, identity_for_inbound) = Vault::open(&vault_path, passphrase.as_str())?;
 
         // Step 2: open Pool (migrations are applied inside Pool::open).
-        let pool = Arc::new(Pool::open(data_dir, &seed)?);
+        let pool = open_pool(data_dir, &seed)?;
 
         // Phase 1.G: one-shot backfill for legacy text rows (idempotent).
         match crate::storage::MessageRepo::new(&pool).backfill_body_text() {
@@ -692,7 +703,7 @@ pub async fn run_loopback(
     let (_vault5, identity_for_transport) = Vault::open(&vault_path, passphrase.as_str())?;
 
     // Step 2: open Pool (migrations applied inside Pool::open).
-    let pool = Arc::new(Pool::open(data_dir, &seed)?);
+    let pool = open_pool(data_dir, &seed)?;
 
     match crate::storage::MessageRepo::new(&pool).backfill_body_text() {
         Ok(_) => {}
@@ -798,7 +809,7 @@ pub async fn run_loopback_with_mailbox(
     let (_vault4, identity_for_inbound) = Vault::open(&vault_path, passphrase.as_str())?;
     let (_vault5, identity_for_transport) = Vault::open(&vault_path, passphrase.as_str())?;
 
-    let pool = Arc::new(Pool::open(data_dir, &seed)?);
+    let pool = open_pool(data_dir, &seed)?;
 
     match crate::storage::MessageRepo::new(&pool).backfill_body_text() {
         Ok(_) => {}
@@ -893,7 +904,7 @@ where
     let (_vault4, identity_for_inbound) = Vault::open(&vault_path, passphrase.as_str())?;
     let (_vault5, identity_for_transport) = Vault::open(&vault_path, passphrase.as_str())?;
 
-    let pool = Arc::new(Pool::open(data_dir, &seed)?);
+    let pool = open_pool(data_dir, &seed)?;
 
     match crate::storage::MessageRepo::new(&pool).backfill_body_text() {
         Ok(_) => {}

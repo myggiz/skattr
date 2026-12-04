@@ -18,6 +18,7 @@
 //! - [`mailbox`]: client of the mailbox server for offline delivery.
 //! - [`delivery`]: outbox, retry, dedup, ACK handling.
 //! - [`storage`]: SQLite persistence with migrations.
+//! - [`fs_atomic`]: durable same-directory file replacement.
 //! - [`daemon`]: top-level process that owns all long-lived handles.
 //!
 //! ## Public API boundary
@@ -42,6 +43,7 @@ pub mod prelude;
 
 pub(crate) mod attachment;
 pub(crate) mod delivery;
+pub(crate) mod fs_atomic;
 
 /// Public re-export of the attachment manifest type for Phase 3.D UI shell.
 /// Allows `skattr-ui` to decode `Kind::File` manifests without widening the
@@ -227,7 +229,8 @@ pub mod test_exports {
         let vault_path = data_dir.join("identity.vault");
         let (_v, id_for_seed) = Vault::open(&vault_path, passphrase.as_str())?;
         let seed = derive_storage_seed(id_for_seed)?;
-        let pool = Pool::open(data_dir, &seed)?;
+        // No temp cleanup: a daemon may be writing one in this directory.
+        let pool = Pool::open_attached(data_dir, &seed)?.pool;
         PendingWelcomeRepo::new(&pool).is_pending(&peer.0)
     }
 

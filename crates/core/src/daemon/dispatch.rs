@@ -6173,7 +6173,7 @@ mod tests {
         // Open a real on-disk pool (snapshot_encrypted uses VACUUM INTO which
         // requires a real working_path; in_memory sets it to /dev/null).
         let seed = crate::identity::Seed::generate().unwrap();
-        let pool = Arc::new(Pool::open(&data_dir, &seed).unwrap());
+        let pool = Arc::new(Pool::open(&data_dir, &seed).unwrap().pool);
 
         // Plant the two non-DB backup inputs that export_backup_from_parts requires.
         std::fs::write(data_dir.join("identity.vault"), b"stub-vault").unwrap();
@@ -6289,7 +6289,7 @@ mod tests {
         let data_dir = tmp.path().to_path_buf();
 
         let seed = Seed::generate().unwrap();
-        let pool = Arc::new(Pool::open(&data_dir, &seed).unwrap());
+        let pool = Arc::new(Pool::open(&data_dir, &seed).unwrap().pool);
         let identity = IdentityKey::from_seed(&seed).unwrap();
         let hub: Arc<DeliveryHub<tokio::io::DuplexStream>> =
             Arc::new(DeliveryHub::new(pool.clone()));
@@ -6384,7 +6384,7 @@ mod tests {
         let data_dir = tmp.path().to_path_buf();
 
         let seed = Seed::generate().unwrap();
-        let pool = Arc::new(Pool::open(&data_dir, &seed).unwrap());
+        let pool = Arc::new(Pool::open(&data_dir, &seed).unwrap().pool);
         let identity = IdentityKey::from_seed(&seed).unwrap();
         let hub: Arc<DeliveryHub<tokio::io::DuplexStream>> =
             Arc::new(DeliveryHub::new(pool.clone()));
@@ -6519,7 +6519,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().to_path_buf();
         let seed = Seed::generate().unwrap();
-        let pool = Arc::new(Pool::open(&data_dir, &seed).unwrap());
+        let pool = Arc::new(Pool::open(&data_dir, &seed).unwrap().pool);
         let identity = IdentityKey::from_seed(&seed).unwrap();
         let hub: Arc<DeliveryHub<tokio::io::DuplexStream>> =
             Arc::new(DeliveryHub::new(pool.clone()));
@@ -6660,7 +6660,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().to_path_buf();
         let seed = Seed::generate().unwrap();
-        let pool = Arc::new(Pool::open(&data_dir, &seed).unwrap());
+        let pool = Arc::new(Pool::open(&data_dir, &seed).unwrap().pool);
         let identity = IdentityKey::from_seed(&seed).unwrap();
         let (events_tx, _) = broadcast::channel::<Event>(16);
         let dispatcher = Arc::new(DaemonInbound::new(pool.clone(), events_tx.clone()));
@@ -6785,7 +6785,7 @@ mod tests {
         let data_dir = tmp.path().to_path_buf();
 
         let seed = Seed::generate().unwrap();
-        let pool = Arc::new(Pool::open(&data_dir, &seed).unwrap());
+        let pool = Arc::new(Pool::open(&data_dir, &seed).unwrap().pool);
         let identity = IdentityKey::from_seed(&seed).unwrap();
         let hub: Arc<DeliveryHub<tokio::io::DuplexStream>> =
             Arc::new(DeliveryHub::new(pool.clone()));
