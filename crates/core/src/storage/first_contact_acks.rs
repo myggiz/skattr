@@ -136,7 +136,7 @@ mod tests {
     fn pool() -> Pool {
         let dir = tempfile::tempdir().unwrap();
         let seed = crate::identity::Seed::generate().unwrap();
-        Pool::open(dir.path(), &seed).unwrap()
+        Pool::open(dir.path(), &seed).unwrap().pool
     }
 
     #[test]

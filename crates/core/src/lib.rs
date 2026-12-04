@@ -229,7 +229,8 @@ pub mod test_exports {
         let vault_path = data_dir.join("identity.vault");
         let (_v, id_for_seed) = Vault::open(&vault_path, passphrase.as_str())?;
         let seed = derive_storage_seed(id_for_seed)?;
-        let pool = Pool::open(data_dir, &seed)?;
+        // No temp cleanup: a daemon may be writing one in this directory.
+        let pool = Pool::open_attached(data_dir, &seed)?.pool;
         PendingWelcomeRepo::new(&pool).is_pending(&peer.0)
     }
 

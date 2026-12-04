@@ -222,10 +222,10 @@ impl Vault {
 
     /// Re-encrypt the vault under a new passphrase.
     ///
-    /// Crash-safe: writes the new vault to a sidecar, fsyncs, then
-    /// renames over the existing path atomically. A crash at any point
-    /// either leaves the old vault intact (rename hasn't landed) or the
-    /// new one (rename has landed) — never neither.
+    /// Crash-safe: writes the new vault to a temp file, fsyncs, then
+    /// renames over the existing path. A crash leaves either the old vault
+    /// or the new one. If the rename lands and only the directory sync
+    /// fails, this returns `Ok`: the file at `path` opens with `new`.
     ///
     /// Takes `&mut self` to serialize concurrent rewrites at the API
     /// boundary — no `self` field is actually mutated; the mutation is
@@ -235,7 +235,14 @@ impl Vault {
         // the file.
         let (_, identity) = Vault::open(&self.path, old)?;
         let vf = encrypt_identity(identity, new)?;
-        atomic_write_vault(&self.path, &vf)?;
+        if let Err(write_err) = atomic_write_vault(&self.path, &vf) {
+            // The rename can land before the directory sync fails. If the
+            // new passphrase opens the file, the rewrite is done.
+            if Vault::open(&self.path, new).is_ok() {
+                return Ok(());
+            }
+            return Err(write_err);
+        }
         Ok(())
     }
 }

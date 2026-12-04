@@ -12,11 +12,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::time::Duration;
 
 use rand::RngCore;
 
 /// Write `bytes` to `path` durably, replacing any existing file.
+///
+/// Same replace-then-sync rule as [`atomic_write_with`]: an error after the
+/// rename means `path` already holds the new bytes.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_with(path, |w| w.write_all(bytes))
 }
@@ -24,8 +28,9 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Stream bytes into `path` durably. `fill` must leave a complete payload;
 /// this function flushes, `sync_all`s, and replaces `path`.
 ///
-/// On failure after the temp file is created, the temp file is removed and
-/// `path` is left unchanged.
+/// On failure before the replace, the temp file is removed and `path` is
+/// unchanged. If the replace succeeds and the parent-directory sync then
+/// fails, this still returns `Err`, but `path` already holds the new file.
 pub(crate) fn atomic_write_with<F>(path: &Path, fill: F) -> io::Result<()>
 where
     F: FnOnce(&mut BufWriter<&mut File>) -> io::Result<()>,
@@ -65,16 +70,21 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+/// A path `cleanup_abandoned_temps` will recognise. Does not create the file.
+pub(crate) fn fresh_temp_path(dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
+    let mut nonce = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    dir.join(format!(
+        ".{}.tmp-{}-{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        hex::encode(nonce)
+    ))
+}
+
 fn create_temp(dir: &Path, file_name: &std::ffi::OsStr) -> io::Result<(PathBuf, File)> {
     for _ in 0..8 {
-        let mut nonce = [0u8; 8];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let tmp = dir.join(format!(
-            ".{}.tmp-{}-{}",
-            file_name.to_string_lossy(),
-            std::process::id(),
-            hex::encode(nonce)
-        ));
+        let tmp = fresh_temp_path(dir, file_name);
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -159,8 +169,9 @@ fn move_file_replace(tmp: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+/// `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, or `ERROR_LOCK_VIOLATION`.
 #[cfg(windows)]
-fn is_transient_sharing(err: &io::Error) -> bool {
+pub(crate) fn is_transient_sharing(err: &io::Error) -> bool {
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
     };
