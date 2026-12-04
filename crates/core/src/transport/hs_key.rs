@@ -107,10 +107,7 @@ fn save(path: &Path, seed: &Seed, bytes: &[u8; 32]) -> Result<()> {
         .finish()
         .map_err(|e| CoreError::Transport(TransportErrorKind::Other(format!("age finish: {e}"))))?;
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, &ciphertext)?;
+    crate::fs_atomic::atomic_write(path, &ciphertext)?;
     Ok(())
 }
 

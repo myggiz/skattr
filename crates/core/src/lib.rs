@@ -18,6 +18,7 @@
 //! - [`mailbox`]: client of the mailbox server for offline delivery.
 //! - [`delivery`]: outbox, retry, dedup, ACK handling.
 //! - [`storage`]: SQLite persistence with migrations.
+//! - [`fs_atomic`]: durable same-directory file replacement.
 //! - [`daemon`]: top-level process that owns all long-lived handles.
 //!
 //! ## Public API boundary
@@ -42,6 +43,7 @@ pub mod prelude;
 
 pub(crate) mod attachment;
 pub(crate) mod delivery;
+pub(crate) mod fs_atomic;
 
 /// Public re-export of the attachment manifest type for Phase 3.D UI shell.
 /// Allows `skattr-ui` to decode `Kind::File` manifests without widening the

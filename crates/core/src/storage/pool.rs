@@ -23,10 +23,11 @@
 //!
 //! Crash model: a `skattr.sqlite.open` sentinel is written while the
 //! plaintext DB is live and removed on clean close. If the process dies
-//! without closing, the plaintext `skattr.sqlite` remains on disk; the next
-//! `Pool::open` detects the residue (plaintext present before decrypt) and
-//! re-encrypts it to `.age` on boot, then continues on the live plaintext —
-//! no data loss, and a current encrypted copy always exists after boot.
+//! without closing, the plaintext `skattr.sqlite` remains on disk. The next
+//! `Pool::open` re-encrypts that residue only after `PRAGMA quick_check`
+//! reports `ok`. A partial or corrupt plaintext is moved aside and, when an
+//! `.age` exists, replaced by a decrypt of that file so it cannot overwrite
+//! a good encrypted copy.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -83,21 +84,52 @@ impl Pool {
         // the clean path (which creates `.sqlite`) is never misclassified.
         let residue = working_path.exists();
 
-        // Decrypt .age → .sqlite if needed.
+        // Decrypt .age → .sqlite if needed. A stale WAL from a discarded
+        // plaintext must not be replayed onto the freshly decrypted file.
         if encrypted_path.exists() && !working_path.exists() {
+            remove_wal_sidecars(&working_path)?;
             decrypt_db(&encrypted_path, &working_path, &passphrase)?;
         }
 
-        let mut conn = rusqlite::Connection::open(&working_path).map_err(|e| {
-            CoreError::Storage(StorageErrorKind::Other(format!("open sqlite: {e}")))
-        })?;
+        let mut restored = false;
+        let mut conn = match rusqlite::Connection::open(&working_path) {
+            Ok(conn) => conn,
+            Err(e) if residue && encrypted_path.exists() && sqlite_error_is_corrupt(&e) => {
+                restored = true;
+                restore_from_encrypted(&working_path, &encrypted_path, &passphrase)?
+            }
+            Err(e) => {
+                return Err(CoreError::Storage(StorageErrorKind::Other(format!(
+                    "open sqlite: {e}"
+                ))));
+            }
+        };
+
+        // Re-encrypt only a residue that passed quick_check. Restoring from
+        // `.age` must not rewrite that file.
+        let mut reencrypt_residue = false;
+        if residue && !restored {
+            match quick_check_ok(&conn) {
+                Ok(true) => reencrypt_residue = true,
+                Ok(false) if encrypted_path.exists() => {
+                    drop(conn);
+                    conn = restore_from_encrypted(&working_path, &encrypted_path, &passphrase)?;
+                }
+                Ok(false) => {
+                    return Err(CoreError::Storage(StorageErrorKind::Other(
+                        "plaintext database failed quick_check and no encrypted copy exists".into(),
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
 
         apply_pragmas(&conn)?;
         crate::storage::migrations::apply(&mut conn)?;
 
-        // Re-encrypt-on-boot: a current `.age` always exists after a crash. The
-        // plaintext stays live for this session (re-encrypted again at close).
-        if residue {
+        // The plaintext stays live for this session and is encrypted again
+        // at close.
+        if reencrypt_residue {
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
                 .map_err(|e| {
                     CoreError::Storage(StorageErrorKind::Other(format!("boot checkpoint: {e}")))
@@ -248,7 +280,14 @@ impl Pool {
             }
             encrypt_db(&snap, out_age, &self.passphrase)
         })();
-        let _ = std::fs::remove_file(&snap); // always clean up the plaintext temp
+        if let Err(e) = std::fs::remove_file(&snap) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    error_kind = ?e.kind(),
+                    "failed to remove plaintext database snapshot"
+                );
+            }
+        }
         result
     }
 
@@ -339,24 +378,13 @@ fn decrypt_db(encrypted: &Path, plaintext: &Path, passphrase: &Zeroizing<String>
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
         .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("age decrypt: {e}"))))?;
 
-    use std::io::{Read, Write};
-    let mut out = std::fs::File::create(plaintext).map_err(|e| {
-        CoreError::Storage(StorageErrorKind::Other(format!("create plaintext: {e}")))
-    })?;
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("age read: {e}"))))?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n]).map_err(|e| {
-            CoreError::Storage(StorageErrorKind::Other(format!("write plaintext: {e}")))
-        })?;
-    }
-    out.sync_all()
-        .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("sync plaintext: {e}"))))?;
+    // The plaintext path appears only after a complete, durable write. A
+    // failed decrypt must not leave a partial `skattr.sqlite` for the next
+    // boot to treat as crash residue.
+    crate::fs_atomic::atomic_write_with(plaintext, |out| {
+        std::io::copy(&mut reader, out).map(|_| ())
+    })
+    .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("write plaintext: {e}"))))?;
     Ok(())
 }
 
@@ -369,15 +397,186 @@ fn wal_sidecars(working: &Path) -> [PathBuf; 2] {
 }
 
 fn remove_plaintext_artifacts(working: &Path, sentinel: &Path) {
-    let _ = std::fs::remove_file(working);
-    for sidecar in wal_sidecars(working) {
-        let _ = std::fs::remove_file(sidecar);
+    // Sentinel last, and only after the DB file itself is gone.
+    if let Err(e) = remove_file_retry(working) {
+        tracing::warn!(
+            error_kind = ?e.kind(),
+            "failed to remove plaintext database file"
+        );
+        for sidecar in wal_sidecars(working) {
+            if let Err(err) = remove_file_retry(&sidecar) {
+                tracing::warn!(
+                    error_kind = ?err.kind(),
+                    "failed to remove plaintext database sidecar"
+                );
+            }
+        }
+        return;
     }
-    let _ = std::fs::remove_file(sentinel);
+    for sidecar in wal_sidecars(working) {
+        if let Err(e) = remove_file_retry(&sidecar) {
+            tracing::warn!(
+                error_kind = ?e.kind(),
+                "failed to remove plaintext database sidecar"
+            );
+        }
+    }
+    if let Err(e) = remove_file_retry(sentinel) {
+        tracing::warn!(
+            error_kind = ?e.kind(),
+            "failed to remove plaintext database sentinel"
+        );
+    }
+}
+
+fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            #[cfg(windows)]
+            if is_transient_sharing(&e) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                return match std::fs::remove_file(path) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
+                };
+            }
+            Err(e)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_transient_sharing(err: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+    matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == ERROR_ACCESS_DENIED as i32
+                || code == ERROR_SHARING_VIOLATION as i32
+                || code == ERROR_LOCK_VIOLATION as i32
+    )
+}
+
+fn remove_wal_sidecars(working: &Path) -> Result<()> {
+    for sidecar in wal_sidecars(working) {
+        match std::fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(CoreError::Storage(StorageErrorKind::Other(format!(
+                    "remove plaintext sidecar: {e}"
+                ))));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sqlite_error_is_corrupt(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
+/// `Ok(true)` only when `PRAGMA quick_check` returns a single `ok`.
+/// Corruption errors are `Ok(false)` so the caller can restore from `.age`
+/// instead of treating them as a fatal open failure.
+fn quick_check_ok(conn: &rusqlite::Connection) -> Result<bool> {
+    let mut stmt = match conn.prepare("PRAGMA quick_check") {
+        Ok(stmt) => stmt,
+        Err(e) if sqlite_error_is_corrupt(&e) => return Ok(false),
+        Err(e) => {
+            return Err(CoreError::Storage(StorageErrorKind::Other(format!(
+                "quick_check: {e}"
+            ))));
+        }
+    };
+    let mut rows = match stmt.query([]) {
+        Ok(rows) => rows,
+        Err(e) if sqlite_error_is_corrupt(&e) => return Ok(false),
+        Err(e) => {
+            return Err(CoreError::Storage(StorageErrorKind::Other(format!(
+                "quick_check: {e}"
+            ))));
+        }
+    };
+    let mut saw_ok = false;
+    let mut saw_bad = false;
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                let msg: String = row.get(0).map_err(|e| {
+                    CoreError::Storage(StorageErrorKind::Other(format!("quick_check: {e}")))
+                })?;
+                if msg == "ok" {
+                    saw_ok = true;
+                } else {
+                    saw_bad = true;
+                }
+            }
+            Ok(None) => break,
+            Err(e) if sqlite_error_is_corrupt(&e) => return Ok(false),
+            Err(e) => {
+                return Err(CoreError::Storage(StorageErrorKind::Other(format!(
+                    "quick_check: {e}"
+                ))));
+            }
+        }
+    }
+    Ok(saw_ok && !saw_bad)
+}
+
+fn restore_from_encrypted(
+    working: &Path,
+    encrypted: &Path,
+    passphrase: &Zeroizing<String>,
+) -> Result<rusqlite::Connection> {
+    quarantine_plaintext(working)?;
+    decrypt_db(encrypted, working, passphrase)?;
+    tracing::warn!("discarded corrupt plaintext database; restored from encrypted copy");
+    rusqlite::Connection::open(working)
+        .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("open sqlite: {e}"))))
+}
+
+fn quarantine_plaintext(working: &Path) -> Result<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    move_aside(working, stamp)?;
+    for sidecar in wal_sidecars(working) {
+        match move_aside(&sidecar, stamp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => match std::fs::remove_file(&sidecar) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(CoreError::Storage(StorageErrorKind::Other(format!(
+                        "remove plaintext sidecar: {e}"
+                    ))));
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn move_aside(path: &Path, stamp: u128) -> std::io::Result<()> {
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+    })?;
+    let dest = path.with_file_name(format!("{}.corrupt-{stamp}", name.to_string_lossy()));
+    std::fs::rename(path, dest)
 }
 
 fn encrypt_db(plaintext: &Path, encrypted: &Path, passphrase: &Zeroizing<String>) -> Result<()> {
-    let plaintext_bytes = std::fs::read(plaintext)?;
     let mut recipient = age::scrypt::Recipient::new(age::secrecy::SecretString::from(
         passphrase.as_str().to_string(),
     ));
@@ -388,34 +587,26 @@ fn encrypt_db(plaintext: &Path, encrypted: &Path, passphrase: &Zeroizing<String>
                 CoreError::Storage(StorageErrorKind::Other(format!("age recipients: {e}")))
             })?;
 
-    let mut ciphertext = Vec::new();
-    let mut writer = encryptor
-        .wrap_output(&mut ciphertext)
-        .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("age wrap: {e}"))))?;
-    use std::io::Write;
-    writer
-        .write_all(&plaintext_bytes)
-        .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("age write: {e}"))))?;
-    writer
-        .finish()
-        .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("age finish: {e}"))))?;
-
-    // Atomic replace via tempfile + rename.
-    let tmp_path = encrypted.with_extension("age.tmp");
-    std::fs::write(&tmp_path, &ciphertext).map_err(|e| {
-        CoreError::Storage(StorageErrorKind::Other(format!(
-            "write ciphertext tmp: {e}"
-        )))
-    })?;
-    std::fs::rename(&tmp_path, encrypted).map_err(|e| {
-        CoreError::Storage(StorageErrorKind::Other(format!("rename ciphertext: {e}")))
-    })?;
+    let mut input = std::fs::File::open(plaintext)?;
+    crate::fs_atomic::atomic_write_with(encrypted, |out| {
+        let mut writer = encryptor.wrap_output(out)?;
+        std::io::copy(&mut input, &mut writer)?;
+        writer.finish()?;
+        Ok(())
+    })
+    .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("write ciphertext: {e}"))))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dir_has_atomic_temp(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .any(|ent| ent.unwrap().file_name().to_string_lossy().contains(".tmp-"))
+    }
 
     #[test]
     fn in_memory_pool_has_migrated_schema() {
@@ -724,6 +915,123 @@ mod tests {
         let x: i64 = conn.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(x, 42);
         // pool is still usable after snapshot
+        pool.close().unwrap();
+    }
+
+    #[test]
+    fn truncated_age_does_not_leave_partial_plaintext() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = Seed::generate().unwrap();
+        Pool::open(tmp.path(), &seed).unwrap().close().unwrap();
+
+        let age_path = tmp.path().join("skattr.sqlite.age");
+        let mut bytes = std::fs::read(&age_path).unwrap();
+        assert!(bytes.len() > 64, "age file unexpectedly small");
+        // Keep a parseable header so decryption starts, then cut the tail so
+        // the stream fails after plaintext bytes have been written.
+        bytes.truncate(bytes.len() - 32);
+        std::fs::write(&age_path, &bytes).unwrap();
+
+        let err = Pool::open(tmp.path(), &seed)
+            .err()
+            .expect("truncated age must fail");
+        assert!(matches!(err, CoreError::Storage(_)));
+        assert!(
+            !tmp.path().join("skattr.sqlite").exists(),
+            "failed decrypt must not leave a partial plaintext DB"
+        );
+        assert!(
+            !dir_has_atomic_temp(tmp.path()),
+            "failed decrypt must not leave a temp file"
+        );
+    }
+
+    #[test]
+    fn corrupt_plaintext_residue_does_not_overwrite_good_age() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = Seed::generate().unwrap();
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        pool.with_mut(|c| {
+            c.execute(
+                "INSERT INTO seen_messages (sender, message_id, seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&[0xABu8; 32][..], &[0x03u8; 16][..], 77i64],
+            )
+            .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            Ok(())
+        })
+        .unwrap();
+        // Snapshot the live plaintext, then close so `.age` holds that row.
+        pool.with_mut(|c| {
+            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            Ok(())
+        })
+        .unwrap();
+        let live = std::fs::read(tmp.path().join("skattr.sqlite")).unwrap();
+        pool.close().unwrap();
+
+        let age_path = tmp.path().join("skattr.sqlite.age");
+        let good_age = std::fs::read(&age_path).unwrap();
+
+        // Interrupted decrypt: a partial copy of a real DB, plus a file that
+        // is not a database at all. Either must not replace the good `.age`.
+        let mut partial = live;
+        partial.truncate(partial.len() / 2);
+        std::fs::write(tmp.path().join("skattr.sqlite"), &partial).unwrap();
+
+        let pool = Pool::open(tmp.path(), &seed).expect("open restores from .age");
+        let n: i64 = pool
+            .with(|c| {
+                c.query_row("SELECT COUNT(*) FROM seen_messages", [], |r| r.get(0))
+                    .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))
+            })
+            .unwrap();
+        assert_eq!(n, 1, "restored DB must contain the pre-crash row");
+        assert_eq!(
+            std::fs::read(&age_path).unwrap(),
+            good_age,
+            "corrupt plaintext must not be re-encrypted over the good .age"
+        );
+        pool.close().unwrap();
+    }
+
+    #[test]
+    fn page_corrupt_residue_is_not_reencrypted_over_good_age() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = Seed::generate().unwrap();
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        pool.with_mut(|c| {
+            c.execute(
+                "INSERT INTO seen_messages (sender, message_id, seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&[0xACu8; 32][..], &[0x04u8; 16][..], 88i64],
+            )
+            .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            Ok(())
+        })
+        .unwrap();
+        let mut live = std::fs::read(tmp.path().join("skattr.sqlite")).unwrap();
+        pool.close().unwrap();
+
+        let age_path = tmp.path().join("skattr.sqlite.age");
+        let good_age = std::fs::read(&age_path).unwrap();
+
+        // Flip a byte past the SQLite header so the file still opens, but
+        // is not intact. Re-encrypting it would destroy the good `.age`.
+        let at = 4096.min(live.len().saturating_sub(1));
+        live[at] ^= 0xFF;
+        std::fs::write(tmp.path().join("skattr.sqlite"), &live).unwrap();
+
+        let pool = Pool::open(tmp.path(), &seed).expect("open restores from .age");
+        let n: i64 = pool
+            .with(|c| {
+                c.query_row("SELECT COUNT(*) FROM seen_messages", [], |r| r.get(0))
+                    .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))
+            })
+            .unwrap();
+        assert_eq!(n, 1, "restored DB must contain the pre-crash row");
+        assert_eq!(std::fs::read(&age_path).unwrap(), good_age);
         pool.close().unwrap();
     }
 

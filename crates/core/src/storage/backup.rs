@@ -97,10 +97,7 @@ fn write_encrypted_archive(
         CoreError::Storage(StorageErrorKind::Other(format!("age finish backup: {e}")))
     })?;
 
-    // Atomic write.
-    let tmp_path = out_path.with_extension("tmp");
-    std::fs::write(&tmp_path, &ciphertext)?;
-    std::fs::rename(&tmp_path, out_path)?;
+    crate::fs_atomic::atomic_write(out_path, &ciphertext)?;
     Ok(())
 }
 
@@ -196,34 +193,49 @@ pub(crate) fn import_backup(archive_path: &Path, data_dir: &Path, seed: &Seed) -
         )))
     })?;
 
-    // Extract gzipped tarball.
+    // Extract gzipped tarball. Each member is written durably; on failure,
+    // members this call created are removed so a retry is not blocked.
     std::fs::create_dir_all(data_dir)?;
     let gz = flate2::read::GzDecoder::new(&tar_gz[..]);
     let mut archive = tar::Archive::new(gz);
-    for entry in archive
-        .entries()
-        .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("tar entries: {e}"))))?
-    {
-        let mut entry = entry
-            .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("tar entry: {e}"))))?;
-        let name = entry
-            .path()
+    let mut written = Vec::new();
+    let extracted = (|| -> Result<()> {
+        for entry in archive
+            .entries()
+            .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("tar entries: {e}"))))?
+        {
+            let mut entry = entry.map_err(|e| {
+                CoreError::Storage(StorageErrorKind::Other(format!("tar entry: {e}")))
+            })?;
+            let name = entry
+                .path()
+                .map_err(|e| {
+                    CoreError::Storage(StorageErrorKind::Other(format!("tar entry path: {e}")))
+                })?
+                .to_string_lossy()
+                .into_owned();
+            if !BACKUP_FILES.contains(&name.as_str()) {
+                return Err(CoreError::Storage(StorageErrorKind::Other(format!(
+                    "unexpected backup entry: {name}"
+                ))));
+            }
+            let dest = data_dir.join(&name);
+            crate::fs_atomic::atomic_write_with(&dest, |out| {
+                std::io::copy(&mut entry, out).map(|_| ())
+            })
             .map_err(|e| {
-                CoreError::Storage(StorageErrorKind::Other(format!("tar entry path: {e}")))
-            })?
-            .to_string_lossy()
-            .into_owned();
-        if !BACKUP_FILES.contains(&name.as_str()) {
-            return Err(CoreError::Storage(StorageErrorKind::Other(format!(
-                "unexpected backup entry: {name}"
-            ))));
+                CoreError::Storage(StorageErrorKind::Other(format!("extract {name}: {e}")))
+            })?;
+            written.push(dest);
         }
-        let dest = data_dir.join(&name);
-        entry.unpack(&dest).map_err(|e| {
-            CoreError::Storage(StorageErrorKind::Other(format!("extract {name}: {e}")))
-        })?;
+        Ok(())
+    })();
+    if extracted.is_err() {
+        for path in &written {
+            let _ = std::fs::remove_file(path);
+        }
     }
-    Ok(())
+    extracted
 }
 
 #[cfg(test)]

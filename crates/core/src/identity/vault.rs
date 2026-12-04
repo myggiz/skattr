@@ -104,52 +104,12 @@ pub(crate) struct VaultFile {
     pub ciphertext: Vec<u8>,
 }
 
-/// Durably write `vf` to `path`: serialize → tempfile → fsync tempfile →
-/// rename over target → fsync parent directory.
-///
-/// On any failure after the tempfile is created, best-effort removes
-/// the `.vault.tmp` sidecar so a subsequent caller sees a clean
-/// filesystem.
+/// Durably write `vf` to `path`. A failed write leaves any existing file
+/// unchanged and removes its temp file.
 fn atomic_write_vault(path: &Path, vf: &VaultFile) -> Result<()> {
-    let tmp_path = path.with_extension("vault.tmp");
-    match atomic_write_vault_inner(path, &tmp_path, vf) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            // Best-effort cleanup. If the sidecar is a directory (test
-            // scenario) or held by another process, this is a no-op —
-            // we don't care; the original error is what matters.
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(e)
-        }
-    }
-}
-
-/// The actual write machinery, wrapped by `atomic_write_vault` for
-/// error-path cleanup.
-fn atomic_write_vault_inner(path: &Path, tmp_path: &Path, vf: &VaultFile) -> Result<()> {
     let mut buf = Vec::new();
     ciborium::ser::into_writer(vf, &mut buf).map_err(|e| CoreError::CborEncode(e.to_string()))?;
-
-    {
-        let mut f = std::fs::File::create(tmp_path)?;
-        use std::io::Write;
-        f.write_all(&buf)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(tmp_path, path)?;
-
-    // Fsync parent directory so the rename itself is durable.
-    if let Some(parent) = path.parent() {
-        #[cfg(unix)]
-        {
-            let dir = std::fs::File::open(parent)?;
-            dir.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = parent;
-        }
-    }
+    crate::fs_atomic::atomic_write(path, &buf)?;
     Ok(())
 }
 
@@ -514,17 +474,25 @@ mod tests {
         assert_ne!(a.as_ref(), b.as_ref());
     }
 
+    fn assert_no_atomic_temps(dir: &std::path::Path) {
+        for ent in std::fs::read_dir(dir).unwrap() {
+            let name = ent.unwrap().file_name();
+            let name = name.to_string_lossy();
+            assert!(!name.contains(".tmp-"), "temp file left behind: {name}");
+        }
+    }
+
     #[test]
     fn no_tempfile_sidecar_after_create() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("id.vault");
         let id = IdentityKey::generate().unwrap();
         Vault::create(&path, id, "pw").unwrap();
-        let sidecar = path.with_extension("vault.tmp");
         assert!(
-            !sidecar.exists(),
+            !path.with_extension("vault.tmp").exists(),
             "tempfile sidecar must be gone after create"
         );
+        assert_no_atomic_temps(tmp.path());
     }
 
     #[test]
@@ -548,50 +516,91 @@ mod tests {
         assert!(matches!(err, crate::error::CoreError::Identity(_)));
     }
 
+    /// Blocks a rewrite for the duration of the guard: the directory is
+    /// read-only on Unix, and the vault file is held without delete-share
+    /// on Windows so the replace fails.
+    struct RewriteBlock {
+        #[cfg(unix)]
+        dir: std::path::PathBuf,
+        #[cfg(windows)]
+        _file: std::fs::File,
+    }
+
+    impl RewriteBlock {
+        fn acquire(dir: &std::path::Path, vault: &std::path::Path) -> Self {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = vault;
+                let mut perm = std::fs::metadata(dir).unwrap().permissions();
+                perm.set_mode(0o500);
+                std::fs::set_permissions(dir, perm).unwrap();
+                Self {
+                    dir: dir.to_path_buf(),
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+                let _ = dir;
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .open(vault)
+                    .unwrap();
+                Self { _file: file }
+            }
+        }
+    }
+
+    impl Drop for RewriteBlock {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perm = std::fs::metadata(&self.dir).unwrap().permissions();
+                perm.set_mode(0o700);
+                std::fs::set_permissions(&self.dir, perm).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                let _ = &self._file;
+            }
+        }
+    }
+
     #[test]
-    fn change_passphrase_survives_simulated_new_create_failure() {
-        // Simulate the "disk full during new-vault write" failure by pre-creating
-        // a busy/unwritable sidecar path before change_passphrase. The rename
-        // should fail cleanly and the OLD vault must still be openable.
-        //
-        // We approximate "unwritable sidecar" by pre-creating `.vault.tmp` as
-        // a directory — File::create will fail with IsADirectory on Unix.
+    fn change_passphrase_leaves_old_vault_when_rewrite_fails() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("id.vault");
         let id = IdentityKey::generate().unwrap();
         let expected_pub = id.public();
         Vault::create(&path, id, "old").unwrap();
-
-        // Block the sidecar path.
-        std::fs::create_dir(path.with_extension("vault.tmp")).unwrap();
-
         let (mut vault, _) = Vault::open(&path, "old").unwrap();
-        let err = vault.change_passphrase("old", "new");
-        assert!(err.is_err(), "sidecar conflict must return Err");
 
-        // Unblock and verify the old vault is still intact.
-        std::fs::remove_dir(path.with_extension("vault.tmp")).unwrap();
+        let block = RewriteBlock::acquire(tmp.path(), &path);
+        let err = vault.change_passphrase("old", "new");
+        drop(block);
+
+        assert!(err.is_err(), "rewrite must fail");
         let (_, opened) = Vault::open(&path, "old").unwrap();
         assert_eq!(opened.public(), expected_pub);
+        assert_no_atomic_temps(tmp.path());
     }
 
     #[test]
-    fn create_overwrites_stale_sidecar() {
-        // A stale .vault.tmp from a prior failed attempt must not block
-        // a fresh Vault::create: the tempfile open truncates, and the
-        // subsequent rename consumes the sidecar. Post-condition: no
-        // .vault.tmp remains.
+    fn create_ignores_stale_fixed_sidecar() {
+        // A leftover from the old fixed sidecar name must not block create.
+        // It is not this writer's temp, so it is left in place.
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("id.vault");
-
         std::fs::write(path.with_extension("vault.tmp"), b"stale").unwrap();
 
         let id = IdentityKey::generate().unwrap();
         Vault::create(&path, id, "pw").unwrap();
-
-        assert!(
-            !path.with_extension("vault.tmp").exists(),
-            "stale sidecar must not remain after successful create"
-        );
+        Vault::open(&path, "pw").unwrap();
+        assert!(path.with_extension("vault.tmp").exists());
+        assert_no_atomic_temps(tmp.path());
     }
 }
