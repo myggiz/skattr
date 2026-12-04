@@ -50,6 +50,15 @@ fn pool_closed() -> CoreError {
     CoreError::Storage(StorageErrorKind::Other("pool is closed".into()))
 }
 
+/// Whether this open should delete temps left by a dead process.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TempCleanup {
+    /// This caller owns the directory. Remove abandoned temps.
+    RemoveAbandoned,
+    /// Another process may be writing a temp here. Leave them.
+    LeaveInUse,
+}
+
 /// What [`Pool::open`] did with a pre-existing plaintext database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recovery {
@@ -102,19 +111,19 @@ impl Pool {
     /// Removes abandoned atomic-write temps first. [`Self::open_attached`]
     /// skips that, for a second open of a directory a daemon is already using.
     pub fn open(data_dir: &Path, seed: &Seed) -> Result<Opened> {
-        Self::open_inner(data_dir, seed, true)
+        Self::open_inner(data_dir, seed, TempCleanup::RemoveAbandoned)
     }
 
     /// Like [`Self::open`], but does not delete temp files. Used when another
     /// process may be writing one in `data_dir`.
     #[cfg(any(test, feature = "test-harness"))]
     pub fn open_attached(data_dir: &Path, seed: &Seed) -> Result<Opened> {
-        Self::open_inner(data_dir, seed, false)
+        Self::open_inner(data_dir, seed, TempCleanup::LeaveInUse)
     }
 
-    fn open_inner(data_dir: &Path, seed: &Seed, cleanup_temps: bool) -> Result<Opened> {
+    fn open_inner(data_dir: &Path, seed: &Seed, temps: TempCleanup) -> Result<Opened> {
         std::fs::create_dir_all(data_dir)?;
-        if cleanup_temps {
+        if temps == TempCleanup::RemoveAbandoned {
             crate::fs_atomic::cleanup_abandoned_temps(data_dir);
             // Older builds wrote a fixed `skattr.snapshot` name.
             if let Err(e) = remove_file_retry(&data_dir.join("skattr.snapshot")) {

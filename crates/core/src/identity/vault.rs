@@ -587,6 +587,18 @@ mod tests {
         let (mut vault, _) = Vault::open(&path, "old").unwrap();
 
         let block = RewriteBlock::acquire(tmp.path(), &path);
+        // Root ignores directory mode bits, so 0o500 does not block the write.
+        #[cfg(unix)]
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp.path().join(".write-probe"))
+            .is_ok()
+        {
+            let _ = std::fs::remove_file(tmp.path().join(".write-probe"));
+            drop(block);
+            return;
+        }
         let err = vault.change_passphrase("old", "new");
         drop(block);
 
