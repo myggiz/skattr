@@ -26,13 +26,20 @@
 //! without closing, the plaintext `skattr.sqlite` remains on disk. The next
 //! `Pool::open` re-encrypts that residue only after `PRAGMA quick_check`
 //! reports `ok`. That check means the file is a consistent database, not
-//! that every row payload was examined. A partial or corrupt plaintext is
-//! moved aside and, when an `.age` exists, replaced by a decrypt of that
-//! file. The damaged bytes are kept as `skattr.sqlite.corrupt-<stamp>.age`
-//! rather than deleted: the `.age` is the last clean copy, so the crashed
-//! session is the file that was set aside. [`Recovery::FromOlderCopy`]
-//! reports that. `quick_check` does not notice a flipped byte inside a
-//! row payload.
+//! that every row payload was examined. A flipped byte inside a row payload
+//! is not caught. A partial or corrupt plaintext is moved aside and, when an
+//! `.age` exists, replaced by a decrypt of that file.
+//!
+//! The damaged bytes stay in the data directory, next to `skattr.sqlite.age`,
+//! as `skattr.sqlite.corrupt-<stamp>.age`. WAL and SHM copies use the same
+//! stamp: `skattr.sqlite-wal.corrupt-<stamp>.age` and
+//! `skattr.sqlite-shm.corrupt-<stamp>.age`. They are age-encrypted with the
+//! same storage passphrase as `skattr.sqlite.age`. Skattr never deletes them.
+//! Delete the file when the crashed copy is no longer needed. If sealing
+//! fails, the plaintext `skattr.sqlite.corrupt-<stamp>` is left in place and
+//! the next open tries again. [`Recovery::FromOlderCopy`] is returned for the
+//! restore itself and for any later open that still finds one of those
+//! plaintext files.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -59,13 +66,15 @@ enum TempCleanup {
     LeaveInUse,
 }
 
-/// What [`Pool::open`] did with a pre-existing plaintext database.
+/// What [`Pool::open`] did when a damaged database or an unsealed
+/// quarantine was present.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recovery {
-    /// Nothing was rolled back.
+    /// No rollback, and no unsealed `.corrupt-*` file was found.
     None,
-    /// The live database was unusable. The pool is the last `.age`.
-    /// `quarantine` is that damaged database, age-encrypted.
+    /// The pool is the last `.age`. `quarantine` is the damaged database:
+    /// the `.age` file when sealing worked, otherwise the plaintext file
+    /// still in the data directory.
     FromOlderCopy { quarantine: PathBuf },
 }
 
@@ -73,7 +82,8 @@ pub enum Recovery {
 pub struct Opened {
     /// The open pool.
     pub pool: Pool,
-    /// `FromOlderCopy` when the live file was rejected.
+    /// `FromOlderCopy` when the live file was rejected, or when an unsealed
+    /// `.corrupt-*` file from an earlier restore was still in the data directory.
     pub recovery: Recovery,
 }
 
@@ -152,6 +162,7 @@ impl Pool {
         // means the prior run did not close cleanly. Computed BEFORE decrypt so
         // the clean path (which creates `.sqlite`) is never misclassified.
         let residue = working_path.exists();
+        let mut sealed_leftover: Option<PathBuf> = None;
 
         // Decrypt .age → .sqlite if needed. A stale WAL from a discarded
         // plaintext must not be replayed onto the freshly decrypted file.
@@ -160,7 +171,7 @@ impl Pool {
             decrypt_db(&encrypted_path, &working_path, &passphrase)?;
             // The encrypted copy decrypted. Seal any damaged file kept from
             // an earlier attempt so it is not left as plaintext.
-            seal_quarantined_plaintext(data_dir, &passphrase);
+            sealed_leftover = seal_quarantined_plaintext(data_dir, &passphrase);
         }
 
         // SQLite treats a zero-byte file as a new empty database, so
@@ -199,7 +210,7 @@ impl Pool {
                     reencrypt_residue = true;
                     // The live file checked out, so a damaged copy set aside
                     // by an earlier failed restore is no longer the only copy.
-                    seal_quarantined_plaintext(data_dir, &passphrase);
+                    sealed_leftover = seal_quarantined_plaintext(data_dir, &passphrase);
                 }
                 Ok(false) if encrypted_path.exists() => {
                     drop(conn);
@@ -248,7 +259,16 @@ impl Pool {
             },
             recovery: match quarantine {
                 Some(quarantine) => Recovery::FromOlderCopy { quarantine },
-                None => Recovery::None,
+                None => match sealed_leftover {
+                    Some(quarantine) => {
+                        tracing::warn!(
+                            quarantine = %quarantine.display(),
+                            "found an unsealed damaged database from an earlier restore"
+                        );
+                        Recovery::FromOlderCopy { quarantine }
+                    }
+                    None => Recovery::None,
+                },
             },
         })
     }
@@ -633,11 +653,12 @@ fn restore_from_encrypted(
     let moved = quarantine_plaintext(working)?;
     decrypt_db(encrypted, working, passphrase)?;
     // The `.age` is the last clean copy, older than the crashed session.
-    // Keep the damaged bytes encrypted. The first moved path is the DB.
+    // Sealing is best-effort. The working file is already the restored copy,
+    // so a seal error is logged and the plaintext quarantine is kept.
     let quarantine = seal_moved(&moved, passphrase)?;
     tracing::warn!(
         quarantine = %quarantine.display(),
-        "restored storage from the last encrypted copy; damaged database kept encrypted"
+        "restored storage from the last encrypted copy; damaged database kept"
     );
     let conn = rusqlite::Connection::open(working)
         .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("open sqlite: {e}"))))?;
@@ -645,24 +666,50 @@ fn restore_from_encrypted(
 }
 
 fn seal_moved(moved: &[PathBuf], passphrase: &Zeroizing<String>) -> Result<PathBuf> {
-    let mut main = None;
+    let Some(fallback) = moved.first() else {
+        return Err(CoreError::Storage(StorageErrorKind::Other(
+            "quarantine produced no file to encrypt".into(),
+        )));
+    };
+    let mut reported = None;
     for path in moved {
         if !path.exists() {
             continue;
         }
-        let sealed = seal_one(path, passphrase)?;
-        if main.is_none() {
-            main = Some(sealed);
+        match seal_one(path, passphrase) {
+            Ok(sealed) => {
+                if reported.is_none() {
+                    reported = Some(sealed);
+                }
+            }
+            Err(_) => {
+                tracing::warn!("failed to encrypt quarantined database; plaintext left in place");
+                if reported.is_none() {
+                    reported = Some(path.clone());
+                }
+            }
         }
     }
-    main.ok_or_else(|| {
-        CoreError::Storage(StorageErrorKind::Other(
-            "quarantine produced no file to encrypt".into(),
-        ))
-    })
+    Ok(reported.unwrap_or_else(|| fallback.clone()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_SEAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn fail_next_seal() {
+    FAIL_NEXT_SEAL.with(|flag| flag.set(true));
 }
 
 fn seal_one(path: &Path, passphrase: &Zeroizing<String>) -> Result<PathBuf> {
+    #[cfg(test)]
+    if FAIL_NEXT_SEAL.with(|flag| flag.replace(false)) {
+        return Err(CoreError::Storage(StorageErrorKind::Other(
+            "encrypt quarantined database failed".into(),
+        )));
+    }
     let name = path.file_name().ok_or_else(|| {
         CoreError::Storage(StorageErrorKind::Other(
             "quarantine path has no file name".into(),
@@ -704,11 +751,14 @@ fn quarantine_plaintext(working: &Path) -> Result<Vec<PathBuf>> {
     Ok(moved)
 }
 
-fn seal_quarantined_plaintext(data_dir: &Path, passphrase: &Zeroizing<String>) {
+/// Seal leftover plaintext quarantines. Returns the main database's path:
+/// the `.age` when sealing worked, otherwise the plaintext file.
+fn seal_quarantined_plaintext(data_dir: &Path, passphrase: &Zeroizing<String>) -> Option<PathBuf> {
     let entries = match std::fs::read_dir(data_dir) {
         Ok(entries) => entries,
-        Err(_) => return,
+        Err(_) => return None,
     };
+    let mut reported = None;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -716,6 +766,7 @@ fn seal_quarantined_plaintext(data_dir: &Path, passphrase: &Zeroizing<String>) {
             continue;
         }
         let path = entry.path();
+        let main = is_main_quarantine_plaintext(&name);
         let sealed = path.with_file_name(format!("{name}.age"));
         match encrypt_db(&path, &sealed, passphrase) {
             Ok(()) => {
@@ -725,12 +776,23 @@ fn seal_quarantined_plaintext(data_dir: &Path, passphrase: &Zeroizing<String>) {
                         "failed to remove quarantined plaintext database"
                     );
                 }
+                if main && reported.is_none() {
+                    reported = Some(sealed);
+                }
             }
             Err(_) => {
                 tracing::warn!("failed to encrypt quarantined database; plaintext left in place");
+                if main && reported.is_none() {
+                    reported = Some(path);
+                }
             }
         }
     }
+    reported
+}
+
+fn is_main_quarantine_plaintext(name: &str) -> bool {
+    name.starts_with("skattr.sqlite.corrupt-") && !name.ends_with(".age")
 }
 
 fn is_quarantine_plaintext(name: &str) -> bool {
@@ -1375,6 +1437,164 @@ mod tests {
             })
             .unwrap();
         assert_eq!(n, 1);
+        pool.close().unwrap();
+    }
+
+    struct ClearSealFail;
+    impl Drop for ClearSealFail {
+        fn drop(&mut self) {
+            FAIL_NEXT_SEAL.with(|flag| flag.set(false));
+        }
+    }
+
+    fn seen_count(pool: &Pool) -> i64 {
+        pool.with(|c| {
+            c.query_row("SELECT COUNT(*) FROM seen_messages", [], |r| r.get(0))
+                .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn seal_failure_keeps_plaintext_and_reports_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = Seed::generate().unwrap();
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        pool.with_mut(|c| {
+            c.execute(
+                "INSERT INTO seen_messages (sender, message_id, seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&[0xB1u8; 32][..], &[0x11u8; 16][..], 111i64],
+            )
+            .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            Ok(())
+        })
+        .unwrap();
+        let mut live = std::fs::read(tmp.path().join("skattr.sqlite")).unwrap();
+        pool.close().unwrap();
+        let age_path = tmp.path().join("skattr.sqlite.age");
+        let good_age = std::fs::read(&age_path).unwrap();
+        live.truncate(live.len() / 2);
+        std::fs::write(tmp.path().join("skattr.sqlite"), &live).unwrap();
+
+        let _clear = ClearSealFail;
+        fail_next_seal();
+        let pool = Pool::open(tmp.path(), &seed).expect("seal failure must not refuse boot");
+        assert!(
+            matches!(pool.recovery, Recovery::FromOlderCopy { .. }),
+            "seal failure must still report the rollback"
+        );
+        let Recovery::FromOlderCopy { quarantine } = &pool.recovery else {
+            return;
+        };
+        assert!(quarantine.exists(), "reported quarantine path must exist");
+        assert!(
+            !quarantine
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".age"),
+            "failed seal must report the plaintext quarantine"
+        );
+        assert!(dir_has_plaintext_quarantine(tmp.path()));
+        assert!(!dir_has_sealed_quarantine(tmp.path()));
+        assert_eq!(std::fs::read(&age_path).unwrap(), good_age);
+        assert_eq!(seen_count(&pool), 1);
+        pool.close().unwrap();
+
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        assert!(
+            matches!(pool.recovery, Recovery::FromOlderCopy { .. }),
+            "the next open must report the still-unsealed quarantine"
+        );
+        assert!(!dir_has_plaintext_quarantine(tmp.path()));
+        assert!(dir_has_sealed_quarantine(tmp.path()));
+        assert_eq!(seen_count(&pool), 1);
+        pool.close().unwrap();
+
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        assert!(matches!(pool.recovery, Recovery::None));
+        assert!(dir_has_sealed_quarantine(tmp.path()));
+        pool.close().unwrap();
+    }
+
+    #[test]
+    fn unsealed_quarantine_beside_good_age_reports_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = Seed::generate().unwrap();
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        pool.with_mut(|c| {
+            c.execute(
+                "INSERT INTO seen_messages (sender, message_id, seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&[0xB2u8; 32][..], &[0x12u8; 16][..], 112i64],
+            )
+            .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            Ok(())
+        })
+        .unwrap();
+        pool.close().unwrap();
+
+        let damaged = tmp.path().join("skattr.sqlite.corrupt-1");
+        std::fs::write(&damaged, b"not a database").unwrap();
+        assert!(!tmp.path().join("skattr.sqlite").exists());
+
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        assert!(
+            matches!(pool.recovery, Recovery::FromOlderCopy { .. }),
+            "an unsealed .corrupt-* file must report the rollback"
+        );
+        let Recovery::FromOlderCopy { quarantine } = &pool.recovery else {
+            return;
+        };
+        let sealed = tmp.path().join("skattr.sqlite.corrupt-1.age");
+        assert_eq!(quarantine, &sealed);
+        assert!(sealed.exists());
+        assert!(!damaged.exists());
+        assert_eq!(seen_count(&pool), 1);
+        pool.close().unwrap();
+
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        assert!(matches!(pool.recovery, Recovery::None));
+        assert!(sealed.exists(), "sealed quarantines are not deleted");
+        pool.close().unwrap();
+    }
+
+    #[test]
+    fn good_residue_with_unsealed_quarantine_reports_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = Seed::generate().unwrap();
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        pool.with_mut(|c| {
+            c.execute(
+                "INSERT INTO seen_messages (sender, message_id, seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&[0xB3u8; 32][..], &[0x13u8; 16][..], 113i64],
+            )
+            .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            Ok(())
+        })
+        .unwrap();
+        let live = std::fs::read(tmp.path().join("skattr.sqlite")).unwrap();
+        pool.close().unwrap();
+
+        std::fs::write(tmp.path().join("skattr.sqlite"), &live).unwrap();
+        let damaged = tmp.path().join("skattr.sqlite.corrupt-2");
+        std::fs::write(&damaged, b"damaged session").unwrap();
+
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        assert!(
+            matches!(pool.recovery, Recovery::FromOlderCopy { .. }),
+            "residue that passes quick_check must still report an unsealed quarantine"
+        );
+        let Recovery::FromOlderCopy { quarantine } = &pool.recovery else {
+            return;
+        };
+        assert_eq!(quarantine, &tmp.path().join("skattr.sqlite.corrupt-2.age"));
+        assert!(quarantine.exists());
+        assert!(!damaged.exists());
+        assert_eq!(seen_count(&pool), 1);
         pool.close().unwrap();
     }
 
