@@ -173,6 +173,50 @@ fn is_transient_sharing(err: &io::Error) -> bool {
     )
 }
 
+/// Remove abandoned `.{name}.tmp-{pid}-{hex}` files in `dir`.
+///
+/// A killed process cannot run the error-path cleanup. Call this at startup,
+/// after the single-daemon lock is held, before any new atomic write in `dir`.
+pub(crate) fn cleanup_abandoned_temps(dir: &Path) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_atomic_temp_name(name) {
+            continue;
+        }
+        if let Err(e) = fs::remove_file(entry.path()) {
+            if e.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(error_kind = ?e.kind(), "failed to remove abandoned temp file");
+            }
+        }
+    }
+}
+
+fn is_atomic_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some((stem, suffix)) = rest.rsplit_once(".tmp-") else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    let Some((pid, hex)) = suffix.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.chars().all(|c| c.is_ascii_digit())
+        && hex.len() == 16
+        && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -269,5 +313,18 @@ mod tests {
         let len = u32::from_le_bytes(got[..4].try_into().unwrap()) as usize;
         assert_eq!(got.len(), 4 + len, "concurrent replace left a torn file");
         assert!(temp_names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn cleanup_removes_only_abandoned_atomic_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let abandoned = dir.path().join(".skattr.sqlite.tmp-1-0123456789abcdef");
+        fs::write(&abandoned, b"plaintext").unwrap();
+        fs::write(dir.path().join("skattr.sqlite"), b"keep").unwrap();
+        fs::write(dir.path().join(".notes"), b"keep").unwrap();
+        cleanup_abandoned_temps(dir.path());
+        assert!(!abandoned.exists());
+        assert_eq!(fs::read(dir.path().join("skattr.sqlite")).unwrap(), b"keep");
+        assert_eq!(fs::read(dir.path().join(".notes")).unwrap(), b"keep");
     }
 }

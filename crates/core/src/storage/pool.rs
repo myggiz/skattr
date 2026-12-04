@@ -64,6 +64,9 @@ impl Pool {
     /// Open (or create) the storage DB under `data_dir`, keyed by `seed`.
     pub fn open(data_dir: &Path, seed: &Seed) -> Result<Self> {
         std::fs::create_dir_all(data_dir)?;
+        // The daemon holds the data-dir lock before `open`. A killed process
+        // can leave a plaintext temp; nothing else is writing one yet.
+        crate::fs_atomic::cleanup_abandoned_temps(data_dir);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -84,6 +87,12 @@ impl Pool {
         // the clean path (which creates `.sqlite`) is never misclassified.
         let residue = working_path.exists();
 
+        // A previous recovery may have moved a damaged DB aside and then
+        // crashed before deleting it. The `.age` is the intact copy.
+        if encrypted_path.exists() {
+            remove_quarantined_plaintext(data_dir);
+        }
+
         // Decrypt .age → .sqlite if needed. A stale WAL from a discarded
         // plaintext must not be replayed onto the freshly decrypted file.
         if encrypted_path.exists() && !working_path.exists() {
@@ -91,17 +100,27 @@ impl Pool {
             decrypt_db(&encrypted_path, &working_path, &passphrase)?;
         }
 
+        // SQLite treats a zero-byte file as a new empty database, so
+        // `quick_check` would return ok and the residue branch would
+        // overwrite a good `.age`. Do not open it.
+        let empty_residue = residue && encrypted_path.exists() && file_is_empty(&working_path)?;
+
         let mut restored = false;
-        let mut conn = match rusqlite::Connection::open(&working_path) {
-            Ok(conn) => conn,
-            Err(e) if residue && encrypted_path.exists() && sqlite_error_is_corrupt(&e) => {
-                restored = true;
-                restore_from_encrypted(&working_path, &encrypted_path, &passphrase)?
-            }
-            Err(e) => {
-                return Err(CoreError::Storage(StorageErrorKind::Other(format!(
-                    "open sqlite: {e}"
-                ))));
+        let mut conn = if empty_residue {
+            restored = true;
+            restore_from_encrypted(&working_path, &encrypted_path, &passphrase)?
+        } else {
+            match rusqlite::Connection::open(&working_path) {
+                Ok(conn) => conn,
+                Err(e) if residue && encrypted_path.exists() && sqlite_error_is_corrupt(&e) => {
+                    restored = true;
+                    restore_from_encrypted(&working_path, &encrypted_path, &passphrase)?
+                }
+                Err(e) => {
+                    return Err(CoreError::Storage(StorageErrorKind::Other(format!(
+                        "open sqlite: {e}"
+                    ))));
+                }
             }
         };
 
@@ -537,22 +556,36 @@ fn restore_from_encrypted(
     encrypted: &Path,
     passphrase: &Zeroizing<String>,
 ) -> Result<rusqlite::Connection> {
-    quarantine_plaintext(working)?;
-    decrypt_db(encrypted, working, passphrase)?;
+    let moved = quarantine_plaintext(working)?;
+    let decrypted = decrypt_db(encrypted, working, passphrase);
+    if decrypted.is_ok() {
+        // The `.age` decrypted. The damaged copy is not a backup; drop it
+        // so a readable database does not stay on disk.
+        for path in &moved {
+            if let Err(e) = remove_file_retry(path) {
+                tracing::warn!(
+                    error_kind = ?e.kind(),
+                    "failed to remove quarantined plaintext database"
+                );
+            }
+        }
+    }
+    decrypted?;
     tracing::warn!("discarded corrupt plaintext database; restored from encrypted copy");
     rusqlite::Connection::open(working)
         .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("open sqlite: {e}"))))
 }
 
-fn quarantine_plaintext(working: &Path) -> Result<()> {
+fn quarantine_plaintext(working: &Path) -> Result<Vec<PathBuf>> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    move_aside(working, stamp)?;
+    let mut moved = Vec::new();
+    moved.push(move_aside(working, stamp)?);
     for sidecar in wal_sidecars(working) {
         match move_aside(&sidecar, stamp) {
-            Ok(()) => {}
+            Ok(dest) => moved.push(dest),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => match std::fs::remove_file(&sidecar) {
                 Ok(()) => {}
@@ -565,15 +598,49 @@ fn quarantine_plaintext(working: &Path) -> Result<()> {
             },
         }
     }
-    Ok(())
+    Ok(moved)
 }
 
-fn move_aside(path: &Path, stamp: u128) -> std::io::Result<()> {
+fn remove_quarantined_plaintext(data_dir: &Path) {
+    let entries = match std::fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !is_quarantine_plaintext(&name) {
+            continue;
+        }
+        if let Err(e) = remove_file_retry(&entry.path()) {
+            tracing::warn!(
+                error_kind = ?e.kind(),
+                "failed to remove quarantined plaintext database"
+            );
+        }
+    }
+}
+
+fn is_quarantine_plaintext(name: &str) -> bool {
+    (name.starts_with("skattr.sqlite.corrupt-")
+        || name.starts_with("skattr.sqlite-wal.corrupt-")
+        || name.starts_with("skattr.sqlite-shm.corrupt-"))
+        && !name.ends_with(".age")
+}
+
+fn file_is_empty(path: &Path) -> Result<bool> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| CoreError::Storage(StorageErrorKind::Other(format!("stat plaintext: {e}"))))?;
+    Ok(meta.len() == 0)
+}
+
+fn move_aside(path: &Path, stamp: u128) -> std::io::Result<PathBuf> {
     let name = path.file_name().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
     })?;
     let dest = path.with_file_name(format!("{}.corrupt-{stamp}", name.to_string_lossy()));
-    std::fs::rename(path, dest)
+    std::fs::rename(path, &dest)?;
+    Ok(dest)
 }
 
 fn encrypt_db(plaintext: &Path, encrypted: &Path, passphrase: &Zeroizing<String>) -> Result<()> {
@@ -601,6 +668,13 @@ fn encrypt_db(plaintext: &Path, encrypted: &Path, passphrase: &Zeroizing<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dir_has_plaintext_quarantine(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().any(|ent| {
+            let name = ent.unwrap().file_name().to_string_lossy().into_owned();
+            name.contains(".corrupt-") && !name.ends_with(".age")
+        })
+    }
 
     fn dir_has_atomic_temp(dir: &Path) -> bool {
         std::fs::read_dir(dir)
@@ -992,6 +1066,7 @@ mod tests {
             good_age,
             "corrupt plaintext must not be re-encrypted over the good .age"
         );
+        assert!(!dir_has_plaintext_quarantine(tmp.path()));
         pool.close().unwrap();
     }
 
@@ -1032,6 +1107,79 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1, "restored DB must contain the pre-crash row");
         assert_eq!(std::fs::read(&age_path).unwrap(), good_age);
+        assert!(
+            !dir_has_plaintext_quarantine(tmp.path()),
+            "damaged plaintext must not remain after restore"
+        );
+        pool.close().unwrap();
+    }
+
+    #[test]
+    fn empty_plaintext_residue_does_not_overwrite_good_age() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = Seed::generate().unwrap();
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        pool.with_mut(|c| {
+            c.execute(
+                "INSERT INTO seen_messages (sender, message_id, seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&[0xADu8; 32][..], &[0x05u8; 16][..], 99i64],
+            )
+            .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            Ok(())
+        })
+        .unwrap();
+        pool.close().unwrap();
+
+        let age_path = tmp.path().join("skattr.sqlite.age");
+        let good_age = std::fs::read(&age_path).unwrap();
+        // The previous decrypt path created the file before writing. A crash
+        // there leaves a zero-byte database, which SQLite would otherwise
+        // open as a new empty DB.
+        std::fs::write(tmp.path().join("skattr.sqlite"), b"").unwrap();
+
+        let pool = Pool::open(tmp.path(), &seed).expect("open restores from .age");
+        let n: i64 = pool
+            .with(|c| {
+                c.query_row("SELECT COUNT(*) FROM seen_messages", [], |r| r.get(0))
+                    .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))
+            })
+            .unwrap();
+        assert_eq!(n, 1, "empty residue must not replace saved history");
+        assert_eq!(std::fs::read(&age_path).unwrap(), good_age);
+        assert!(!dir_has_plaintext_quarantine(tmp.path()));
+        pool.close().unwrap();
+    }
+
+    #[test]
+    fn open_removes_abandoned_plaintext_temp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = Seed::generate().unwrap();
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        pool.with_mut(|c| {
+            c.execute(
+                "INSERT INTO seen_messages (sender, message_id, seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&[0xAEu8; 32][..], &[0x06u8; 16][..], 100i64],
+            )
+            .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))?;
+            Ok(())
+        })
+        .unwrap();
+        pool.close().unwrap();
+
+        let abandoned = tmp.path().join(".skattr.sqlite.tmp-9-0123456789abcdef");
+        std::fs::write(&abandoned, b"secret-plaintext").unwrap();
+        let pool = Pool::open(tmp.path(), &seed).unwrap();
+        assert!(
+            !abandoned.exists(),
+            "abandoned plaintext temp must be removed"
+        );
+        let n: i64 = pool
+            .with(|c| {
+                c.query_row("SELECT COUNT(*) FROM seen_messages", [], |r| r.get(0))
+                    .map_err(|e| CoreError::Storage(StorageErrorKind::Other(e.to_string())))
+            })
+            .unwrap();
+        assert_eq!(n, 1);
         pool.close().unwrap();
     }
 

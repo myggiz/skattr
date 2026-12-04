@@ -220,13 +220,16 @@ pub(crate) fn import_backup(archive_path: &Path, data_dir: &Path, seed: &Seed) -
                 ))));
             }
             let dest = data_dir.join(&name);
+            // Record the path first. A directory sync can fail after the
+            // rename has already published `dest`, and a retry must still
+            // be able to remove it.
+            written.push(dest.clone());
             crate::fs_atomic::atomic_write_with(&dest, |out| {
                 std::io::copy(&mut entry, out).map(|_| ())
             })
             .map_err(|e| {
                 CoreError::Storage(StorageErrorKind::Other(format!("extract {name}: {e}")))
             })?;
-            written.push(dest);
         }
         Ok(())
     })();
