@@ -70,9 +70,9 @@ ignore = [
     # arti-client whose tor-dirmgr range includes it (0.49 allows `<0.43`)
     # and this workspace's rusqlite pin moved in the same change.
     # The issue needs a crafted database and `-wal` pair, and the only
-    # code path that opens such files is the client's crash-residue path
-    # in `storage/pool.rs`, which needs local write access to the state
-    # directory.
+    # code path in the client that opens such files is the client's
+    # crash-residue path in `storage/pool.rs`, which needs local write
+    # access to the state directory.
     #   - RUSTSEC-2026-0459
     "RUSTSEC-2026-0459",
     # curve25519-dalek AVX-512 scalar-multiplication bug. Patched only in
