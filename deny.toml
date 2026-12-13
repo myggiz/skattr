@@ -10,48 +10,12 @@ targets = [
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
-# All four ignores below are Arti-transitive advisories with no safe
-# upgrade available in the arti-client 0.41 dependency tree. Revisit
-# each when Arti bumps:
-#   - RUSTSEC-2024-0436: `paste 1.0.15` unmaintained; Arti → fs-mistrust
-#     → pwd-grp → paste. Project is archived upstream; no drop-in fix.
-#   - RUSTSEC-2026-0097: `rand` + custom logger unsoundness; depends on
-#     a combination we do not hit in production. Arti's internal use.
-#   - RUSTSEC-2023-0071: `rsa` Marvin timing sidechannel. Arti uses
-#     rsa transitively; we never construct RSA private keys ourselves.
-#   - RUSTSEC-2026-0173: `proc-macro-error2` unmaintained (the maintained
-#     fork of proc-macro-error, itself RUSTSEC-2024-0370). Build-time
-#     proc-macro dep via `getset → tor-dircommon → arti-client`; not in the
-#     shipped artifact. No fix until Arti drops getset. Pre-existing on master.
+# `rsa` Marvin timing sidechannel. Arti uses rsa transitively; we never
+# construct RSA private keys ourselves. No safe upgrade in the arti-client
+# 0.41 dependency tree. Revisit when Arti bumps.
+#   - RUSTSEC-2023-0071
 ignore = [
-    "RUSTSEC-2024-0436",
-    "RUSTSEC-2026-0097",
     "RUSTSEC-2023-0071",
-    "RUSTSEC-2026-0173",
-    # The next block is Tauri 2.x transitive — gtk-rs GTK3 bindings on
-    # Linux + a handful of other crates that ship with the WebKit2GTK
-    # backend. All are "unmaintained" advisories rather than active
-    # vulnerabilities. Tauri's roadmap moves to a non-GTK backend on
-    # Linux; revisit when Tauri ships GTK4 / wry-only support.
-    #   - RUSTSEC-2024-0411..0420: gtk3, gdk, gdkx11, atk, gdk-sys, etc.
-    #   - RUSTSEC-2024-0370: proc-macro-error (used by glib-macros).
-    #   - RUSTSEC-2025-0075..0100: unic-* (used by Tauri's text-handling).
-    "RUSTSEC-2024-0370",
-    "RUSTSEC-2024-0411",
-    "RUSTSEC-2024-0412",
-    "RUSTSEC-2024-0413",
-    "RUSTSEC-2024-0414",
-    "RUSTSEC-2024-0415",
-    "RUSTSEC-2024-0416",
-    "RUSTSEC-2024-0417",
-    "RUSTSEC-2024-0418",
-    "RUSTSEC-2024-0419",
-    "RUSTSEC-2024-0420",
-    "RUSTSEC-2025-0075",
-    "RUSTSEC-2025-0080",
-    "RUSTSEC-2025-0081",
-    "RUSTSEC-2025-0098",
-    "RUSTSEC-2025-0100",
     # quick-xml XML-*parsing* DoS advisories (fixed in quick-xml >= 0.41).
     # Two copies are hard-pinned below 0.41 by the Tauri 2.11.0 stack and
     # cannot be bumped without a Tauri upgrade (`tauri = "=2.11.0"`):
@@ -97,21 +61,6 @@ ignore = [
     # OpenMLS provider bump (#84).
     #   - RUSTSEC-2026-0387
     "RUSTSEC-2026-0387",
-    # basic-toml unmaintained (archived upstream). Pulled by i18n-config, the
-    # build-time config reader behind age's i18n-embed-fl macro. No newer
-    # i18n-config drops it. Revisit when age moves off i18n-embed-fl or
-    # i18n-config switches to `toml`.
-    #   - RUSTSEC-2026-0374
-    "RUSTSEC-2026-0374",
-    # zvariant / zbus_names / zvariant_derive unmaintained: merged into
-    # zbus 6. We get zbus 5 through tauri-plugin-opener and
-    # tauri-plugin-single-instance (skattr-ui, Linux D-Bus only); reaching
-    # zbus 6 needs plugin releases outside the `tauri = "=2.11.0"` pin.
-    # Revisit with the next Tauri bump.
-    #   - RUSTSEC-2026-0370, RUSTSEC-2026-0371, RUSTSEC-2026-0372
-    "RUSTSEC-2026-0370",
-    "RUSTSEC-2026-0371",
-    "RUSTSEC-2026-0372",
     # libsqlite3-sys bundles SQLite before 3.54.0 (CVE-2026-119375).
     # Patched in libsqlite3-sys >= 0.39.0, which ships with rusqlite >= 0.41.
     # There is no patched 0.36.x. rusqlite 0.38.0 — our pin, and what
@@ -120,6 +69,10 @@ ignore = [
     # Remove when this tree links a single rusqlite >= 0.41. That needs an
     # arti-client whose tor-dirmgr range includes it (0.49 allows `<0.43`)
     # and this workspace's rusqlite pin moved in the same change.
+    # The issue needs a crafted database and `-wal` pair: the client opens
+    # one only on the crash-residue path in `storage/pool.rs` (local write
+    # access to the state directory), and the mailbox server opens its own
+    # database in `store.rs` (local write access to that directory).
     #   - RUSTSEC-2026-0459
     "RUSTSEC-2026-0459",
     # curve25519-dalek AVX-512 scalar-multiplication bug. Patched only in
