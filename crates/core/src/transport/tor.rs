@@ -47,9 +47,36 @@ pub struct TorConfig {
     pub trust_dir_permissions: bool,
 }
 
+/// Shared handle to an Arti client.
+///
+/// Constructors return `Arc<TorClient<_>>`, and `TorClient` is not `Clone`.
+/// Cloning this handle clones the `Arc`.
+pub(crate) type SharedTorClient = Arc<TorClient<TokioRustlsRuntime>>;
+
+/// Install the process-wide rustls crypto provider if none is set.
+///
+/// Arti's rustls runtime does not install one. The first TLS handshake
+/// panics without it. ring is already in the dependency tree and does not
+/// need CMake or NASM, which the aws-lc-rs provider needs on Windows.
+///
+/// Safe to call more than once. A provider that is already installed is
+/// left in place.
+pub fn install_rustls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // ring's provider is deprecated in rustls because it has no
+        // post-quantum algorithms. It is the provider that builds on
+        // Windows without CMake or NASM.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        // The only failure is a provider installed between the check and
+        // this call. Either way, a provider is set.
+        let _ = provider.install_default();
+    }
+}
+
 /// Opaque handle to a running Arti instance.
 pub struct TorRuntime {
-    client: TorClient<TokioRustlsRuntime>,
+    client: SharedTorClient,
     status_tx: watch::Sender<TorStatus>,
     /// Ownership anchor for the background status-forwarding task.
     _status_task: tokio::task::JoinHandle<()>,
@@ -67,12 +94,13 @@ impl TorRuntime {
     /// Boot Arti with the given config. Returns once bootstrap completes
     /// or fails; use [`TorRuntime::status`] to observe interim progress.
     pub async fn bootstrap(config: TorConfig) -> Result<Self> {
+        install_rustls_provider();
         std::fs::create_dir_all(&config.state_dir)?;
         let cache_dir = config.state_dir.join("cache");
         std::fs::create_dir_all(&cache_dir)?;
 
-        // `TorClientConfigBuilder::from_directories` is the idiomatic 0.41 API
-        // (plain `.default().storage(…).build()` is internal).
+        // `from_directories` is the public builder. Plain
+        // `.default().storage(…).build()` is crate-private.
         let mut builder = TorClientConfigBuilder::from_directories(&config.state_dir, &cache_dir);
         // Relax Arti's fs-mistrust ancestor-permission policing ONLY when the
         // caller explicitly opts in (`trust_dir_permissions`). Arti otherwise
@@ -156,7 +184,7 @@ impl TorRuntime {
 
     /// Internal: access the underlying `TorClient`. Called by the HS
     /// publish path and the outbound connect path.
-    pub(crate) fn client(&self) -> &TorClient<TokioRustlsRuntime> {
+    pub(crate) fn client(&self) -> &SharedTorClient {
         &self.client
     }
 
@@ -303,9 +331,7 @@ fn hs_id_keypair_from_secret(
     secret32: &zeroize::Zeroizing<[u8; 32]>,
 ) -> tor_hscrypto::pk::HsIdKeypair {
     use tor_llcrypto::pk::ed25519;
-    // `ed25519::Keypair` is a re-export of `ed25519_dalek::SigningKey`.
-    // `SigningKey::from_bytes` is infallible (never panics; accepts any
-    // 32 bytes — Ed25519 has no weak-key check on the seed).
+    // `Keypair::from_bytes` accepts any 32-byte secret and is infallible.
     let dalek_kp = ed25519::Keypair::from_bytes(secret32);
     let expanded = ed25519::ExpandedKeypair::from(&dalek_kp);
     tor_hscrypto::pk::HsIdKeypair::from(expanded)
@@ -322,7 +348,7 @@ fn hs_id_keypair_from_secret(
 ///
 /// If the slot is empty, the derived keypair is inserted fresh.
 fn inject_hs_secret(
-    client: &TorClient<TokioRustlsRuntime>,
+    client: &SharedTorClient,
     nickname: &tor_hsservice::HsNickname,
     secret: &crate::transport::hs_key::HsSecretBytes,
 ) -> Result<()> {
@@ -555,6 +581,7 @@ mod tests {
         let mut builder = TorClientConfigBuilder::from_directories(&state, &cache);
         builder.storage().permissions().dangerously_trust_everyone();
         let tor_config = builder.build().unwrap();
+        install_rustls_provider();
         let runtime = TokioRustlsRuntime::current().unwrap();
         let client = TorClient::with_runtime(runtime)
             .config(tor_config)
@@ -597,6 +624,44 @@ mod tests {
         walk(root, root, &mut out);
         out.sort();
         out
+    }
+
+    /// Read the committed Arti keystore offline and check it still yields
+    /// the recorded onion. No network: an unbootstrapped client is enough
+    /// for `keymgr`.
+    #[tokio::test]
+    async fn saved_keystore_entry_matches_recorded_onion() {
+        install_rustls_provider();
+        let recorded = std::fs::read_to_string(compat_onion_dir().join("address.txt")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        copy_dir(
+            &compat_onion_dir().join("keystore"),
+            &state.join("keystore"),
+        );
+        let cache = state.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut builder = TorClientConfigBuilder::from_directories(&state, &cache);
+        builder.storage().permissions().dangerously_trust_everyone();
+        let tor_config = builder.build().unwrap();
+        let runtime = TokioRustlsRuntime::current().unwrap();
+        let client = TorClient::with_runtime(runtime)
+            .config(tor_config)
+            .create_unbootstrapped_async()
+            .await
+            .unwrap();
+        let nickname = "compat".parse::<tor_hsservice::HsNickname>().unwrap();
+        let spec = tor_hsservice::HsIdKeypairSpecifier::new(nickname);
+        let keymgr = client.keymgr().expect("keymgr");
+        let stored = keymgr
+            .get::<tor_hscrypto::pk::HsIdKeypair>(&spec)
+            .expect("keymgr get")
+            .expect("fixture keystore entry");
+        let hs_id = tor_hscrypto::pk::HsIdKey::from(&stored).id();
+        use safelog::DisplayRedacted as _;
+        let address = hs_id.display_unredacted().to_string();
+        assert_eq!(address, recorded.trim());
+        assert_eq!(address, onion_address(&fixed_hs_secret()));
     }
 
     #[tokio::test]

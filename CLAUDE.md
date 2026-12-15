@@ -713,7 +713,7 @@ In `core`, only these are public API: `daemon`, `identity` (key types only), `en
 
 ## Dep version gotchas
 
-- `rusqlite` is pinned at 0.38 (not latest) — `arti-client 0.41`'s `tor-dirmgr` transitively requires `>=0.36,<0.39`. Bumping breaks the `links = "sqlite3"` uniqueness rule. Revisit when arti bumps.
+- `rusqlite` is pinned at 0.38 (not latest). `tor-dirmgr` 0.49 accepts `>=0.36,<0.43`, so the pin can move without an Arti bump; it stays at 0.38 until that separate change. A second `libsqlite3-sys` cannot be linked (`links = "sqlite3"`).
 - OpenMLS crate versions do not line up: `openmls` 0.8, `openmls_traits` 0.5, `openmls_rust_crypto` 0.5, `openmls_basic_credential` 0.5. Keep this pin until `openmls` 0.10.0 final is on crates.io, then move the crates together. See the locked OpenMLS crate pin above. Do not bump one crate so its number matches the others.
 - `[u8; N>32]` fields (signatures, 64-byte keys) need `#[serde(with = "serde_big_array::BigArray")]` — serde derive doesn't cover arrays longer than 32.
 - `ciborium::ser::Error` / `de::Error` are generic over `W::Error`/`R::Error`; `#[from]` is fragile. Use `.map_err(|e| CoreError::CborEncode(e.to_string()))`.

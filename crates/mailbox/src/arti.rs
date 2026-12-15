@@ -72,11 +72,14 @@ pub async fn run_onion(
     nickname: &str,
     server: Arc<MailboxServer>,
 ) -> Result<OnionListener> {
+    // The mailbox process does not go through `TorRuntime::bootstrap`,
+    // which is the other place this is called.
+    skattr_core::daemon::install_rustls_provider();
     std::fs::create_dir_all(arti_state_dir).context("create arti state dir")?;
     let cache_dir = arti_state_dir.join("cache");
     std::fs::create_dir_all(&cache_dir).context("create arti cache dir")?;
 
-    // Arti 0.41 refuses to open a state_dir or cache_dir that is
+    // Arti refuses to open a state_dir or cache_dir that is
     // group- or world-readable; default umask leaves them at 0755 so
     // we must chmod to 0700 ourselves. systemd's `StateDirectory`
     // also defaults to 0755 so this is a production fix, not just a
@@ -94,7 +97,7 @@ pub async fn run_onion(
         }
     }
 
-    // `from_directories` is the idiomatic 0.41 builder; mirrors
+    // `from_directories` is the public builder; mirrors
     // `core::transport::tor::TorRuntime::bootstrap`.
     let tor_config: TorClientConfig =
         TorClientConfigBuilder::from_directories(arti_state_dir, &cache_dir)
@@ -103,7 +106,7 @@ pub async fn run_onion(
 
     let runtime = TokioRustlsRuntime::current().context("arti runtime: requires tokio reactor")?;
 
-    let tor: TorClient<TokioRustlsRuntime> = TorClient::with_runtime(runtime)
+    let tor: Arc<TorClient<TokioRustlsRuntime>> = TorClient::with_runtime(runtime)
         .config(tor_config)
         .create_unbootstrapped_async()
         .await
@@ -140,7 +143,7 @@ pub async fn run_onion(
         tokio::pin!(rend_requests);
         while let Some(rend_req) = rend_requests.next().await {
             // Accept the rendezvous (negotiates the rendezvous circuit).
-            // 0.41: `RendRequest::accept` is async and returns
+            // `RendRequest::accept` is async and returns
             // `Result<impl Stream<Item = StreamRequest>, _>`.
             let stream_requests = match rend_req.accept().await {
                 Ok(s) => s,
