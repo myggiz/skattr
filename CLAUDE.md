@@ -675,6 +675,7 @@ These are decided and changing them has cascading consequences. Full rationale l
 - **Tor:** Arti (`arti-client` + `tor-hsservice`). Fallback to shelling out to system `tor` is documented in workstream 0.C but **not** something to architect around unless Arti blocks you.
 - **Noise pattern:** `Noise_XK_25519_ChaChaPoly_BLAKE2s` (via `snow`) — plain XK, `psk = None` at every production call site. (A `Noise_XKpsk3_…` constant exists but no production path selects it; the invite PSK is applied at the MLS layer, not in Noise.) Identity keys are the Noise static keys — **distinct from onion service keys** (see design §1.1).
 - **MLS ciphersuite:** `MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519`. Note: the design doc mentions a 256-bit variant in prose; the bootstrap prompt and Phase 1 decision lock the 128-bit variant — use the 128-bit one.
+- **OpenMLS crate pin:** `openmls` 0.8, `openmls_traits` 0.5, and `openmls_rust_crypto` 0.5 stay as they are until `openmls` 0.10.0 final is on crates.io. The version numbers do not line up; these crates move together, and `openmls_basic_credential` 0.5 moves with them. Do not bump one crate to match another's number. The Arti, rusqlite, and dalek/snow/age upgrades land first. The move to 0.10 is a later change under SKA-46 and SKA-107.
 - **Crypto libraries:** `ed25519-dalek`, `chacha20poly1305` (XChaCha20-Poly1305), `argon2`, `hkdf`, `sha2`, `blake2`, plus `age` for at-rest encryption. Argon2id params: `m=64MiB, t=3, p=4` (written per-file into the vault CBOR, so a file's own params govern its decrypt). `x25519-dalek` is a declared dep, but production X25519 runs through `snow`'s resolver and a hand-derived static — our own use of the crate is a derivation cross-check test.
 - **Seed phrase:** BIP39 — the 32-byte root secret is *entropy-encoded* as 24 words (no BIP39 passphrase, no PBKDF2 stretching stage). Derivation: `HKDF-SHA256(salt=∅, ikm=seed, info="skattr-identity-v1") → ed25519 seed → keypair`. Domain-separate every HKDF use (eight distinct `INFO_*` constants live in `identity/derive.rs`).
 - **Wire serialization:** CBOR via `ciborium`. Config: TOML.
@@ -713,7 +714,7 @@ In `core`, only these are public API: `daemon`, `identity` (key types only), `en
 ## Dep version gotchas
 
 - `rusqlite` is pinned at 0.38 (not latest) — `arti-client 0.41`'s `tor-dirmgr` transitively requires `>=0.36,<0.39`. Bumping breaks the `links = "sqlite3"` uniqueness rule. Revisit when arti bumps.
-- OpenMLS triplet version numbers don't line up: `openmls = 0.8`, `openmls_traits = 0.5`, `openmls_rust_crypto = 0.5`. Don't "match" them.
+- OpenMLS crate versions do not line up: `openmls` 0.8, `openmls_traits` 0.5, `openmls_rust_crypto` 0.5, `openmls_basic_credential` 0.5. Keep this pin until `openmls` 0.10.0 final is on crates.io, then move the crates together. See the locked OpenMLS crate pin above. Do not bump one crate so its number matches the others.
 - `[u8; N>32]` fields (signatures, 64-byte keys) need `#[serde(with = "serde_big_array::BigArray")]` — serde derive doesn't cover arrays longer than 32.
 - `ciborium::ser::Error` / `de::Error` are generic over `W::Error`/`R::Error`; `#[from]` is fragile. Use `.map_err(|e| CoreError::CborEncode(e.to_string()))`.
 

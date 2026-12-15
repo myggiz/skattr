@@ -480,4 +480,148 @@ mod tests {
         rt_a.shutdown().await.expect("A: shutdown");
         rt_b.shutdown().await.expect("B: shutdown");
     }
+
+    fn compat_onion_dir() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat/onion")
+    }
+
+    fn fixed_hs_secret() -> crate::transport::hs_key::HsSecretBytes {
+        let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+        let marker = b"skattr-compat-onion-key!!";
+        raw[..marker.len()].copy_from_slice(marker);
+        raw[31] = 0x44;
+        raw
+    }
+
+    fn onion_address(secret: &crate::transport::hs_key::HsSecretBytes) -> String {
+        let kp = super::hs_id_keypair_from_secret(secret);
+        let hs_id = tor_hscrypto::pk::HsIdKey::from(&kp).id();
+        use safelog::DisplayRedacted as _;
+        let address = hs_id.display_unredacted().to_string();
+        address
+    }
+
+    fn copy_dir(src: &std::path::Path, dest: &std::path::Path) {
+        std::fs::create_dir_all(dest).unwrap();
+        for ent in std::fs::read_dir(src).unwrap() {
+            let ent = ent.unwrap();
+            let to = dest.join(ent.file_name());
+            if ent.file_type().unwrap().is_dir() {
+                copy_dir(&ent.path(), &to);
+            } else {
+                std::fs::copy(ent.path(), &to).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn onion_address_from_fixed_secret_is_stable() {
+        let address = onion_address(&fixed_hs_secret());
+        assert!(
+            address.ends_with(".onion") && address.len() == 62,
+            "unexpected onion form: {address}"
+        );
+        let recorded = std::fs::read_to_string(compat_onion_dir().join("address.txt")).unwrap();
+        assert_eq!(address, recorded.trim());
+        let key_path =
+            compat_onion_dir().join("keystore/hss/compat/ks_hs_id.ed25519_expanded_private");
+        let header = std::fs::read(&key_path).expect("arti keystore fixture");
+        assert!(
+            header.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----"),
+            "keystore fixture should be an OpenSSH private key"
+        );
+    }
+
+    #[test]
+    #[ignore = "rewrites tests/fixtures/compat/onion/address.txt"]
+    fn write_onion_address_fixture() {
+        let dir = compat_onion_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let address = onion_address(&fixed_hs_secret());
+        std::fs::write(dir.join("address.txt"), format!("{address}\n")).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "writes tests/fixtures/compat/onion/keystore with an unbootstrapped Arti client"]
+    async fn write_onion_keystore_fixture() {
+        use arti_client::config::TorClientConfigBuilder;
+        use arti_client::TorClient;
+        use tor_rtcompat::tokio::TokioRustlsRuntime;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let cache = state.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut builder = TorClientConfigBuilder::from_directories(&state, &cache);
+        builder.storage().permissions().dangerously_trust_everyone();
+        let tor_config = builder.build().unwrap();
+        let runtime = TokioRustlsRuntime::current().unwrap();
+        let client = TorClient::with_runtime(runtime)
+            .config(tor_config)
+            .create_unbootstrapped_async()
+            .await
+            .unwrap();
+        let nickname = "compat".parse::<tor_hsservice::HsNickname>().unwrap();
+        super::inject_hs_secret(&client, &nickname, &fixed_hs_secret()).unwrap();
+        drop(client);
+
+        let src = state.join("keystore");
+        assert!(
+            src.is_dir(),
+            "keystore missing; state tree: {:?}",
+            list_rel(&state)
+        );
+        let dest = compat_onion_dir().join("keystore");
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest).unwrap();
+        }
+        copy_dir(&src, &dest);
+    }
+
+    fn list_rel(root: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(_) => return,
+            };
+            for ent in entries.flatten() {
+                let path = ent.path();
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(rel.display().to_string());
+                }
+            }
+        }
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    #[ignore = "real Tor bootstrap; saved keystore must publish the same .onion"]
+    async fn onion_address_stable_on_saved_arti_state() {
+        let recorded = std::fs::read_to_string(compat_onion_dir().join("address.txt")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        copy_dir(
+            &compat_onion_dir().join("keystore"),
+            &state.join("keystore"),
+        );
+        let mut rt = TorRuntime::bootstrap(TorConfig {
+            state_dir: state,
+            socks_port: None,
+            trust_dir_permissions: true,
+        })
+        .await
+        .expect("bootstrap");
+        let seed = crate::identity::Seed::from_bytes([0x53; 32]);
+        let onion = rt
+            .publish_onion(&tmp.path().join("hs.key.age"), &seed, "compat")
+            .await
+            .expect("publish");
+        assert_eq!(onion, recorded.trim());
+        rt.shutdown().await.expect("shutdown");
+    }
 }

@@ -17,6 +17,9 @@ pub(crate) mod key_package;
 pub(crate) mod provider;
 pub(crate) mod state_machine;
 
+#[cfg(test)]
+mod compat;
+
 pub(crate) use error_kind::MlsErrorKind;
 
 #[cfg(not(feature = "test-harness"))]
