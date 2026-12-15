@@ -23,6 +23,11 @@ identity.vault
 *.onion
 hostname
 
+# Throwaway compatibility fixtures. Not a user database or a user key.
+!crates/core/tests/fixtures/compat/**/*.sqlite
+!crates/core/tests/fixtures/compat/**/*.sqlite-wal
+!crates/core/tests/fixtures/compat/**/*.age
+
 # proptest auto-generated regression seeds (we don't check these in)
 proptest-regressions/
 *.proptest-regressions
