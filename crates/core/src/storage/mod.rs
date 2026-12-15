@@ -17,6 +17,9 @@
 mod error_kind;
 pub(crate) use error_kind::StorageErrorKind;
 
+#[cfg(test)]
+mod compat;
+
 pub(crate) mod attachments;
 pub(crate) mod backup;
 pub(crate) mod contacts;

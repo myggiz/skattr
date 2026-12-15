@@ -21,6 +21,9 @@ pub mod key;
 pub mod seed;
 pub mod vault;
 
+#[cfg(test)]
+mod compat;
+
 pub use key::{IdentityKey, PublicKey, Signature};
 pub use seed::{Mnemonic, Seed};
 pub use vault::Vault;

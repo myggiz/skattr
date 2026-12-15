@@ -697,3 +697,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "noise_compat.rs"]
+mod compat;
