@@ -998,7 +998,7 @@ impl crate::mailbox::poll::MailboxConnectFactory for NoopMailboxFactory {
 /// the `PollScheduler` (per-tick poll connections) and the `DaemonHandle`
 /// (AddMailbox / RemoveMailbox / RotateOnion probes).
 struct ArtiMailboxFactory {
-    tor_client: arti_client::TorClient<tor_rtcompat::tokio::TokioRustlsRuntime>,
+    tor_client: crate::transport::tor::SharedTorClient,
 }
 
 #[async_trait::async_trait]

@@ -80,6 +80,33 @@ jobs:
           . "$HOME/.cargo/env"
           cargo build -p skattr-cli
 
+  # Informational. rust-toolchain.toml stays on 1.95. This job reports
+  # whether the arti SIGSEGV that docs/build/flatpak.md ties to Rust 1.96
+  # is gone on Arti 0.49. continue-on-error so a 1.96 failure does not
+  # block merges on the pinned toolchain.
+  rust-1-96:
+    name: clippy / test (Rust 1.96, informational)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.0"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-1.96
+      - name: clippy
+        run: |
+          . "$HOME/.cargo/env"
+          cargo clippy --workspace --exclude skattr-ui --all-targets --all-features -- -D warnings
+      - name: test
+        run: |
+          . "$HOME/.cargo/env"
+          cargo test --workspace --exclude skattr-ui --features test-harness
+
   ui:
     name: ui (skattr-ui)
     runs-on: ubuntu-latest

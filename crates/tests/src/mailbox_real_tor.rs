@@ -19,7 +19,7 @@
 //! than a cryptic spawn failure.
 //!
 //! Mirrors `delivery_real_tor.rs` in shape: the client side bootstraps
-//! its own Arti runtime in a 0700 tempdir (Arti 0.41 refuses to open a
+//! its own Arti runtime in a 0700 tempdir (Arti refuses to open a
 //! group- or world-readable `state_dir`), connects to the spawned
 //! mailbox's published onion, then exercises one Deposit and one
 //! Challenge round-trip.
@@ -39,7 +39,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::process::{Child, Command};
 use tokio_util::codec::Framed;
 
-/// Create a tempdir with 0700 permissions — Arti 0.41 refuses to open
+/// Create a tempdir with 0700 permissions — Arti refuses to open
 /// a `state_dir` that is group- or world-readable. Mirrors
 /// `delivery_real_tor.rs::arti_friendly_tempdir`.
 fn arti_friendly_tempdir() -> TempDir {
@@ -138,7 +138,9 @@ async fn deposit_and_challenge_over_real_tor() -> Result<()> {
     // Mirror `core::transport::tor::TorRuntime::bootstrap` — workspace
     // standardises on `TokioRustlsRuntime::current()` rather than
     // `PreferredRuntime::current()` because the surrounding code
-    // already requires a Tokio reactor.
+    // already requires a Tokio reactor. This test builds a TorClient
+    // directly, so it installs the rustls provider itself.
+    skattr_core::daemon::install_rustls_provider();
     let runtime = tor_rtcompat::tokio::TokioRustlsRuntime::current()
         .map_err(|e| anyhow::anyhow!("arti runtime: requires tokio reactor: {e}"))?;
     let cfg = arti_client::config::TorClientConfigBuilder::from_directories(

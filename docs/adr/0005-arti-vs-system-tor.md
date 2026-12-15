@@ -17,8 +17,8 @@ realistic options were:
 
 ## Decision
 
-**Embed Arti.** Concretely: `arti-client` 0.41.x with onion-service
-server features on; `tor-hsservice` 0.41.x for the HS side.
+**Embed Arti.** Concretely: `arti-client` 0.49.x with onion-service
+server features on; `tor-hsservice` 0.49.x for the HS side.
 
 **Unstable Arti surface in use (re-grep on every Arti bump):**
 
@@ -51,7 +51,7 @@ server features on; `tor-hsservice` 0.41.x for the HS side.
   opposite; corrected 2026-08-07 — the same overclaim was struck from the
   README in Phase 4.B.)
 - **Bad:** Arti's onion-service surface is the youngest part of its
-  public API. Upgrades may break us. We pin to specific 0.41.x
+  public API. Upgrades may break us. We pin to specific 0.49.x
   minor versions and re-qualify at every phase exit.
 - **Bad:** `experimental-api` and `onion-service-cli-extra` expose a broad
   unstable surface. See the feature list under *Decision* for what we actually

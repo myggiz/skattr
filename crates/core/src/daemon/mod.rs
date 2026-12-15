@@ -30,6 +30,7 @@ pub(crate) mod retention;
 pub mod smoke;
 pub mod state;
 
+pub use crate::transport::tor::install_rustls_provider;
 pub use commands::{Command, CommandResult};
 pub use config::Config;
 pub use error_kind::DaemonErrorKind;

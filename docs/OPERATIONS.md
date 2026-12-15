@@ -146,7 +146,7 @@ route is to run `skattr daemon` once more and let it exit cleanly.
 
 ### Arti bootstrap fails with "filesystem permissions"
 
-Arti 0.41 refuses to open a `state_dir` that's group- or
+Arti refuses to open a `state_dir` that's group- or
 world-readable. If you see:
 
 ```
