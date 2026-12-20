@@ -18,8 +18,8 @@ pub(crate) struct ArtiTransport {
     /// Guards the one-time publish (needs `&mut TorRuntime`) and shutdown
     /// (consumes `TorRuntime`, hence the `Option` so it can be `take`n).
     runtime: Mutex<Option<TorRuntime>>,
-    /// Cheap Clone handle for concurrent dials (no lock on the hot path).
-    client: arti_client::TorClient<tor_rtcompat::tokio::TokioRustlsRuntime>,
+    /// Shared client handle for concurrent dials (no lock on the hot path).
+    client: crate::transport::tor::SharedTorClient,
 }
 
 impl ArtiTransport {

@@ -44,8 +44,8 @@ impl OnionListener {
             use futures::StreamExt;
             tokio::pin!(rend_requests);
             while let Some(request) = rend_requests.next().await {
-                // `RendRequest::accept` is async in tor-hsservice 0.41 and
-                // returns `Result<impl Stream<Item = StreamRequest> + Unpin, ClientError>`.
+                // `RendRequest::accept` is async and returns
+                // `Result<impl Stream<Item = StreamRequest> + Unpin, ClientError>`.
                 let stream_requests = match request.accept().await {
                     Ok(s) => s,
                     Err(e) => {

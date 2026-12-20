@@ -4,8 +4,14 @@
 //! Two-daemon E2E over real Arti. Ignored by default — run with:
 //!
 //! ```bash
-//! cargo test -p skattr-tests --release -- --ignored cli_real_tor
+//! cargo test -p skattr-tests --release -- --ignored full_flow_over_real_tor --nocapture
 //! ```
+//!
+//! Each run uses fresh temp directories, so it measures a cold start.
+//! Set `SKATTR_REAL_TOR_DIR_A` and `SKATTR_REAL_TOR_DIR_B` to reuse those
+//! directories instead. `arti/` is kept (guard and circuit state) and
+//! everything else in the directory is removed, so the run is still a
+//! first contact.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -90,6 +96,68 @@ async fn exec(socket_path: &Path, cmd: Command) -> Result<CommandResult, IpcClie
 }
 
 // ---------------------------------------------------------------------------
+// Directories
+// ---------------------------------------------------------------------------
+
+struct RealTorDirs {
+    a: std::path::PathBuf,
+    b: std::path::PathBuf,
+    /// Keeps temp directories alive for the cold-start path.
+    _tmps: Vec<tempfile::TempDir>,
+}
+
+/// Cold start uses fresh temp dirs. When both `SKATTR_REAL_TOR_DIR_A` and
+/// `SKATTR_REAL_TOR_DIR_B` are set, those directories are reused and only
+/// `arti/` is kept.
+fn real_tor_dirs() -> RealTorDirs {
+    match (
+        std::env::var_os("SKATTR_REAL_TOR_DIR_A"),
+        std::env::var_os("SKATTR_REAL_TOR_DIR_B"),
+    ) {
+        (Some(a), Some(b)) => {
+            let a = std::path::PathBuf::from(a);
+            let b = std::path::PathBuf::from(b);
+            prepare_warm_dir(&a);
+            prepare_warm_dir(&b);
+            RealTorDirs {
+                a,
+                b,
+                _tmps: Vec::new(),
+            }
+        }
+        _ => {
+            let tmp_a = tempfile::tempdir().unwrap();
+            let tmp_b = tempfile::tempdir().unwrap();
+            let a = tmp_a.path().to_path_buf();
+            let b = tmp_b.path().to_path_buf();
+            RealTorDirs {
+                a,
+                b,
+                _tmps: vec![tmp_a, tmp_b],
+            }
+        }
+    }
+}
+
+fn prepare_warm_dir(path: &Path) {
+    if path.is_dir() {
+        for ent in std::fs::read_dir(path).unwrap() {
+            let ent = ent.unwrap();
+            if ent.file_name() == "arti" {
+                continue;
+            }
+            let entry_path = ent.path();
+            if entry_path.is_dir() {
+                std::fs::remove_dir_all(&entry_path).unwrap();
+            } else {
+                std::fs::remove_file(&entry_path).unwrap();
+            }
+        }
+    }
+    std::fs::create_dir_all(path).unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // Test
 // ---------------------------------------------------------------------------
 
@@ -102,15 +170,14 @@ async fn exec(socket_path: &Path, cmd: Command) -> Result<CommandResult, IpcClie
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real Tor bootstrap; run with: cargo test -p skattr-tests --release -- --ignored cli_real_tor"]
 async fn full_flow_over_real_tor() {
-    let tmp_a = tempfile::tempdir().unwrap();
-    let tmp_b = tempfile::tempdir().unwrap();
+    let dirs = real_tor_dirs();
 
     eprintln!("Bootstrapping Alice daemon…");
-    let (ready_a, shutdown_a, task_a) = spawn_real_daemon(tmp_a.path()).await;
+    let (ready_a, shutdown_a, task_a) = spawn_real_daemon(&dirs.a).await;
     eprintln!("Alice ready — onion: {}", ready_a.onion);
 
     eprintln!("Bootstrapping Bob daemon…");
-    let (ready_b, shutdown_b, task_b) = spawn_real_daemon(tmp_b.path()).await;
+    let (ready_b, shutdown_b, task_b) = spawn_real_daemon(&dirs.b).await;
     eprintln!("Bob ready — onion: {}", ready_b.onion);
 
     let sock_a = &ready_a.ipc_socket;

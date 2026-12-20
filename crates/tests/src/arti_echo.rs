@@ -17,7 +17,7 @@ use skattr_core::identity::Seed;
 use skattr_core::test_exports::{OnionListener, TorConfig, TorRuntime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Create a tempdir with 0700 permissions — Arti 0.41 refuses to open
+/// Create a tempdir with 0700 permissions — Arti refuses to open
 /// a `state_dir` that's group- or world-readable.
 fn arti_friendly_tempdir() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();

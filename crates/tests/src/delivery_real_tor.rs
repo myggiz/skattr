@@ -27,7 +27,7 @@ use skattr_core::test_exports::{
     OnionListener, Outbox, Pool, ReceiveOutcome, SeenMessagesRepo, TorConfig, TorRuntime,
 };
 
-/// Create a tempdir with 0700 permissions — Arti 0.41 refuses to open
+/// Create a tempdir with 0700 permissions — Arti refuses to open
 /// a `state_dir` that is group- or world-readable.
 fn arti_friendly_tempdir() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();

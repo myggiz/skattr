@@ -58,6 +58,7 @@ tor-hscrypto = { workspace = true }
 tor-llcrypto = { workspace = true }
 tor-rtcompat = { workspace = true }
 safelog = { workspace = true }
+rustls = { workspace = true }
 
 # MLS
 openmls = { workspace = true }
