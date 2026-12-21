@@ -70,9 +70,9 @@ base64 = "0.22"
 hex = "0.4"
 
 # Storage
-# tor-dirmgr 0.49 accepts rusqlite >=0.36,<0.43. This pin stays at 0.38;
-# moving it is a separate change.
-rusqlite = { version = "0.38", features = ["bundled"] }
+# tor-dirmgr 0.49 accepts rusqlite >=0.36,<0.43. 0.42 is the newest
+# release inside that range (libsqlite3-sys 0.40, bundled SQLite 3.54.1).
+rusqlite = { version = "0.42", features = ["bundled"] }
 age = { version = "0.11", features = ["armor"] }
 tar = "0.4"
 flate2 = "1"
