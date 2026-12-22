@@ -64,19 +64,6 @@ ignore = [
     # OpenMLS provider bump (#84).
     #   - RUSTSEC-2026-0387
     "RUSTSEC-2026-0387",
-    # libsqlite3-sys bundles SQLite before 3.54.0 (CVE-2026-119375).
-    # Patched in libsqlite3-sys >= 0.39.0, which ships with rusqlite >= 0.41.
-    # There is no patched 0.36.x. rusqlite 0.38.0 — our pin — requires
-    # libsqlite3-sys ^0.36. tor-dirmgr 0.49 accepts `>=0.36, <0.43`, so the
-    # pin can move without another Arti bump. A second libsqlite3-sys
-    # cannot be linked (`links = "sqlite3"`). Remove when this tree links
-    # a single rusqlite >= 0.41.
-    # The issue needs a crafted database and `-wal` pair, and the only
-    # code path in the client that opens such files is the client's
-    # crash-residue path in `storage/pool.rs`, which needs local write
-    # access to the state directory.
-    #   - RUSTSEC-2026-0459
-    "RUSTSEC-2026-0459",
     # curve25519-dalek AVX-512 scalar-multiplication bug. Patched only in
     # >= 5.1.0. tor-llcrypto 0.49 resolves a >= 5.1 copy, but ed25519-dalek
     # 2, x25519-dalek 2, snow 0.9, age 0.11 and the OpenMLS provider still

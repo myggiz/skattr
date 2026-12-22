@@ -9,6 +9,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 _In-progress patch line. The version is bumped per build for tracking; entries
 accumulate here and are stamped with a date when a build is cut._
 
+### Security
+
+- Bundled SQLite updated to 3.54.1 (`rusqlite` 0.38 → 0.42), fixing
+  CVE-2026-119375 / RUSTSEC-2026-0459. The issue needed a crafted database
+  and `-wal` file pair in the app's state directory, so it required local
+  write access. (#274)
+
 ### Fixed
 
 - **Messages that could not be sent now say so** (#227, #228, #229). A message
