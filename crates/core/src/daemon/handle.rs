@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -137,7 +138,19 @@ where
     /// row so the sweeper sends the first Welcome immediately instead of waiting
     /// for its next periodic tick. The sweeper is the SOLE Welcome-delivery path.
     pub(crate) welcome_nudge: Arc<tokio::sync::Notify>,
+    /// How long `add_contact` waits for the Welcome acknowledgement after
+    /// nudging the sweeper, in milliseconds. Production uses
+    /// [`ADD_CONTACT_ACK_WAIT_MS`]. Unit-test constructors use 0 so existing
+    /// add tests stay immediate. Tests that exercise the wait set a short
+    /// bound through [`DaemonHandle::set_add_ack_wait`].
+    pub(crate) add_ack_wait_ms: AtomicU64,
 }
+
+/// Production bound for the post-add wait until the peer acknowledges the
+/// Welcome. The soak saw every immediate send fail and a retry 5 to 10
+/// seconds later succeed. 15 seconds covers that window plus one 5-second
+/// sweep interval, and stays under the 20-second cap.
+pub(crate) const ADD_CONTACT_ACK_WAIT_MS: u64 = 15_000;
 
 impl<S> DaemonHandle<S>
 where
@@ -178,6 +191,7 @@ where
             backup_key: None,
             wipe_target: Arc::new(Mutex::new(None)),
             welcome_nudge: Arc::new(tokio::sync::Notify::new()),
+            add_ack_wait_ms: AtomicU64::new(0),
         }
     }
 
@@ -210,6 +224,7 @@ where
             backup_key: None,
             wipe_target: Arc::new(Mutex::new(None)),
             welcome_nudge: Arc::new(tokio::sync::Notify::new()),
+            add_ack_wait_ms: AtomicU64::new(0),
         }
     }
 
@@ -249,6 +264,7 @@ where
             backup_key: None,
             wipe_target: Arc::new(Mutex::new(None)),
             welcome_nudge: Arc::new(tokio::sync::Notify::new()),
+            add_ack_wait_ms: AtomicU64::new(ADD_CONTACT_ACK_WAIT_MS),
         }
     }
 
@@ -293,6 +309,19 @@ where
     /// fails closed with `InvalidArgument` if the key is absent.
     pub(crate) fn set_backup_key(&mut self, key: zeroize::Zeroizing<[u8; 32]>) {
         self.backup_key = Some(key);
+    }
+
+    /// Override the post-add Welcome-ack wait. Used by tests that need a
+    /// short bound without waiting the production 15 seconds.
+    pub(crate) fn set_add_ack_wait(&self, wait: std::time::Duration) {
+        let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        self.add_ack_wait_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Current post-add Welcome-ack wait.
+    #[must_use]
+    pub(crate) fn add_ack_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.add_ack_wait_ms.load(Ordering::Relaxed))
     }
 
     /// Snapshot the latest cached `TorStatus`. Non-blocking RwLock read.
@@ -427,6 +456,7 @@ where
                 .map(|b| zeroize::Zeroizing::new(*b)),
             wipe_target: self.wipe_target.clone(),
             welcome_nudge: self.welcome_nudge.clone(),
+            add_ack_wait_ms: AtomicU64::new(self.add_ack_wait_ms.load(Ordering::Relaxed)),
         }
     }
 }

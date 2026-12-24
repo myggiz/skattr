@@ -554,6 +554,22 @@ where
     handle.welcome_nudge.notify_one();
     tracing::info!("first-contact: welcome persisted for durable re-send");
 
+    // SKA-115: wait a bounded time for the Welcome acknowledgement so an
+    // immediate send after add can succeed. The send guard stays: frames
+    // sent while the pending row exists would be lost. If the bound
+    // passes, add still succeeds and the contact stays PendingJoin.
+    wait_for_welcome_ack(handle, inviter).await?;
+
+    let pending = is_peer_pending(&handle.pool, &inviter).map_err(map_err)?;
+    let welcome_failed = crate::storage::PendingWelcomeRepo::new(&handle.pool)
+        .is_failed(&inviter.0)
+        .map_err(map_err)?;
+    let group_state = if pending {
+        crate::daemon::commands::MlsGroupStateLabel::PendingJoin
+    } else {
+        crate::daemon::commands::MlsGroupStateLabel::Active
+    };
+
     Ok(CommandResult::ContactAdded(ContactSummary {
         pubkey: inviter,
         nickname: None,
@@ -563,14 +579,71 @@ where
         unread_count: 0,
         last_message_preview: None,
         last_ts_recv: None,
-        // #101: first contact is PendingJoin until the peer Acks — the
-        // pending_welcomes row was just inserted in the genesis transaction.
-        group_state: Some(crate::daemon::commands::MlsGroupStateLabel::PendingJoin),
+        group_state: Some(group_state),
         last_read_row_id: None,
         muted: false,
         peer_mailboxes: Vec::new(),
-        welcome_failed: false,
+        welcome_failed,
     }))
+}
+
+/// Wait until the pending Welcome row for `peer` is gone, the contact is
+/// removed, the daemon event bus closes, or the handle's bound elapses.
+///
+/// Subscribes to the event bus before reading the pending row so an
+/// acknowledgement that arrives before this wait starts is not missed.
+/// Holds no database transaction and no group lock while waiting.
+async fn wait_for_welcome_ack<S>(
+    handle: &DaemonHandle<S>,
+    peer: crate::identity::PublicKey,
+) -> std::result::Result<(), IpcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use crate::daemon::error_kind::DaemonErrorKind;
+    use crate::storage::ContactRepo;
+
+    let bound = handle.add_ack_wait();
+    if bound.is_zero() {
+        return Ok(());
+    }
+
+    let mut events = handle.events_tx.subscribe();
+    let deadline = tokio::time::Instant::now() + bound;
+
+    loop {
+        match ContactRepo::new(&handle.pool).get(&peer) {
+            Ok(None) => {
+                return Err(IpcError::Daemon(DaemonErrorKind::ContactNotFound));
+            }
+            Ok(Some(_)) => {}
+            Err(e) => return Err(map_err(e)),
+        }
+
+        match is_peer_pending(&handle.pool, &peer) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(e) => return Err(map_err(e)),
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(now);
+
+        tokio::select! {
+            _ = tokio::time::sleep(remaining) => return Ok(()),
+            recv = events.recv() => {
+                match recv {
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    // Event bus closed: daemon is shutting down. Return
+                    // the current pending state rather than failing add.
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
 }
 
 /// A first-contact Welcome to `peer` is still unacked (#93/#108): the local
@@ -7195,5 +7268,178 @@ mod tests {
             outbox_rows, 0,
             "no outbox row written when send_file is blocked on pending peer"
         );
+    }
+
+    /// SKA-115: after `add_contact` returns, an immediate send must succeed
+    /// when the Welcome acknowledgement arrives a short time later.
+    ///
+    /// On current master this fails: `add_contact` returns as soon as the
+    /// pending row is committed, so the send hits `is_peer_pending`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn add_then_immediate_send_succeeds_when_ack_arrives_after_short_delay() {
+        use crate::envelope::Kind;
+        use crate::storage::PendingWelcomeRepo;
+
+        let handle_a = test_handle();
+        handle_a.set_onion("alice-ack-delay.onion".to_string());
+        let alice = handle_a.identity.public();
+
+        let CommandResult::InviteCreated { url, .. } = execute_command(
+            handle_a.clone(),
+            Command::CreateInvite {
+                nickname: None,
+                ttl_secs: Some(3600),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected InviteCreated");
+        };
+
+        let handle_b = test_handle_with_dialer();
+        // Bound is much longer than the add timeout below. If the wait
+        // ignored the ack event and slept to the deadline, add would miss
+        // the 5 s timeout.
+        handle_b.set_add_ack_wait(std::time::Duration::from_secs(30));
+        let pool_b = handle_b.pool.clone();
+        let events_b = handle_b.events_tx.clone();
+        let ack_task = tokio::spawn(async move {
+            let repo = PendingWelcomeRepo::new(&pool_b);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if repo.is_pending(&alice.0).unwrap() {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("pending_welcomes row never appeared");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            repo.delete(&alice.0).unwrap();
+            let _ = events_b.send(Event::ContactUpdated(alice));
+        });
+
+        let CommandResult::ContactAdded(summary) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            execute_command(handle_b.clone(), Command::AddContact { invite_url: url }),
+        )
+        .await
+        .expect("add must return when the ack event arrives, not wait out the 30 s bound")
+        .unwrap() else {
+            panic!("expected ContactAdded");
+        };
+        assert_eq!(
+            summary.group_state,
+            Some(crate::daemon::commands::MlsGroupStateLabel::Active),
+            "add must report Active once the acknowledgement arrived"
+        );
+
+        let send = execute_command(
+            handle_b,
+            Command::SendMessage {
+                contact: summary.pubkey,
+                kind: Kind::Text { body: "hi".into() },
+            },
+        )
+        .await;
+        ack_task.await.unwrap();
+        assert!(
+            matches!(send, Ok(CommandResult::MessageSent { .. })),
+            "immediate send after add must succeed once the ack arrives, got {send:?}"
+        );
+    }
+
+    /// SKA-115: if the acknowledgement never arrives, add still succeeds
+    /// with PendingJoin and send still returns the current clear error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn add_returns_pending_join_when_ack_does_not_arrive_in_time() {
+        use crate::daemon::error_kind::DaemonErrorKind;
+        use crate::envelope::Kind;
+
+        let handle_a = test_handle();
+        handle_a.set_onion("alice-ack-timeout.onion".to_string());
+
+        let CommandResult::InviteCreated { url, .. } = execute_command(
+            handle_a.clone(),
+            Command::CreateInvite {
+                nickname: None,
+                ttl_secs: Some(3600),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected InviteCreated");
+        };
+
+        let handle_b = test_handle_with_dialer();
+        handle_b.set_add_ack_wait(std::time::Duration::from_millis(150));
+
+        let add_handle = handle_b.clone();
+        let add_fut = execute_command(add_handle, Command::AddContact { invite_url: url });
+        tokio::pin!(add_fut);
+
+        // Other commands must keep working while add is waiting.
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
+            res = &mut add_fut => panic!("add returned before the wait bound: {res:?}"),
+        }
+        let listed = execute_command(handle_b.clone(), Command::ListContacts)
+            .await
+            .expect("ListContacts must succeed while add is waiting");
+        assert!(
+            matches!(listed, CommandResult::Contacts(_)),
+            "expected Contacts, got {listed:?}"
+        );
+
+        let CommandResult::ContactAdded(summary) = add_fut.await.unwrap() else {
+            panic!("expected ContactAdded");
+        };
+        assert_eq!(
+            summary.group_state,
+            Some(crate::daemon::commands::MlsGroupStateLabel::PendingJoin),
+            "add must still succeed with PendingJoin when the bound passes"
+        );
+
+        let err = execute_command(
+            handle_b,
+            Command::SendMessage {
+                contact: summary.pubkey,
+                kind: Kind::Text { body: "hi".into() },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                IpcError::Daemon(DaemonErrorKind::InvalidArgument { .. })
+            ),
+            "expected InvalidArgument, got {err:?}"
+        );
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("not connected yet"),
+            "user-facing message must contain 'not connected yet', got: {msg}"
+        );
+    }
+
+    /// SKA-115: if the pending row is already gone when the wait starts,
+    /// `wait_for_welcome_ack` must return without waiting for an event or
+    /// the bound. A long bound and a short timeout make a missed check fail.
+    #[tokio::test]
+    async fn wait_for_welcome_ack_returns_when_pending_row_already_gone() {
+        let handle = test_handle();
+        let (pk, _gid) = seed_connected_contact(&handle, 0xAE);
+        handle.set_add_ack_wait(std::time::Duration::from_secs(30));
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            wait_for_welcome_ack(&handle, pk),
+        )
+        .await
+        .expect("wait must return at once when the pending row is already gone")
+        .expect("wait_for_welcome_ack");
     }
 }
