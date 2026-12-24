@@ -17,8 +17,8 @@ We adopt the **RustCrypto** ecosystem plus **OpenMLS** and **snow**.
 
 | Primitive | Crate | Notes |
 |-----------|-------|-------|
-| Ed25519 | `ed25519-dalek` v2 | `zeroize` feature on. The de-facto Rust Ed25519 crate. |
-| X25519 | `x25519-dalek` v2 | `static_secrets` + `zeroize` features. |
+| Ed25519 | `ed25519-dalek` v3 | `zeroize` feature on. The de-facto Rust Ed25519 crate. |
+| X25519 | `x25519-dalek` v3 | `static_secrets` + `zeroize` features. |
 | ChaCha20-Poly1305 | `chacha20poly1305` | RustCrypto; constant-time by construction. |
 | SHA-256 | `sha2` | RustCrypto. |
 | HKDF | `hkdf` | RustCrypto; HKDF-SHA256. |
