@@ -7297,7 +7297,10 @@ mod tests {
         };
 
         let handle_b = test_handle_with_dialer();
-        handle_b.set_add_ack_wait(std::time::Duration::from_millis(500));
+        // Bound is much longer than the add timeout below. If the wait
+        // ignored the ack event and slept to the deadline, add would miss
+        // the 5 s timeout.
+        handle_b.set_add_ack_wait(std::time::Duration::from_secs(30));
         let pool_b = handle_b.pool.clone();
         let events_b = handle_b.events_tx.clone();
         let ack_task = tokio::spawn(async move {
@@ -7317,11 +7320,13 @@ mod tests {
             let _ = events_b.send(Event::ContactUpdated(alice));
         });
 
-        let CommandResult::ContactAdded(summary) =
-            execute_command(handle_b.clone(), Command::AddContact { invite_url: url })
-                .await
-                .unwrap()
-        else {
+        let CommandResult::ContactAdded(summary) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            execute_command(handle_b.clone(), Command::AddContact { invite_url: url }),
+        )
+        .await
+        .expect("add must return when the ack event arrives, not wait out the 30 s bound")
+        .unwrap() else {
             panic!("expected ContactAdded");
         };
         assert_eq!(
@@ -7420,74 +7425,21 @@ mod tests {
         );
     }
 
-    /// SKA-115: an acknowledgement that arrives before the wait starts
-    /// must not be missed. add returns Active and an immediate send works.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn add_sees_ack_that_arrives_before_wait_starts() {
-        use crate::envelope::Kind;
-        use crate::storage::PendingWelcomeRepo;
+    /// SKA-115: if the pending row is already gone when the wait starts,
+    /// `wait_for_welcome_ack` must return without waiting for an event or
+    /// the bound. A long bound and a short timeout make a missed check fail.
+    #[tokio::test]
+    async fn wait_for_welcome_ack_returns_when_pending_row_already_gone() {
+        let handle = test_handle();
+        let (pk, _gid) = seed_connected_contact(&handle, 0xAE);
+        handle.set_add_ack_wait(std::time::Duration::from_secs(30));
 
-        let handle_a = test_handle();
-        handle_a.set_onion("alice-ack-early.onion".to_string());
-        let alice = handle_a.identity.public();
-
-        let CommandResult::InviteCreated { url, .. } = execute_command(
-            handle_a.clone(),
-            Command::CreateInvite {
-                nickname: None,
-                ttl_secs: Some(3600),
-            },
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            wait_for_welcome_ack(&handle, pk),
         )
         .await
-        .unwrap() else {
-            panic!("expected InviteCreated");
-        };
-
-        let handle_b = test_handle_with_dialer();
-        handle_b.set_add_ack_wait(std::time::Duration::from_millis(500));
-        let pool_b = handle_b.pool.clone();
-        let events_b = handle_b.events_tx.clone();
-        let ack_task = tokio::spawn(async move {
-            let repo = PendingWelcomeRepo::new(&pool_b);
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                if repo.is_pending(&alice.0).unwrap() {
-                    repo.delete(&alice.0).unwrap();
-                    let _ = events_b.send(Event::ContactUpdated(alice));
-                    return;
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    panic!("pending_welcomes row never appeared");
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        });
-
-        let CommandResult::ContactAdded(summary) =
-            execute_command(handle_b.clone(), Command::AddContact { invite_url: url })
-                .await
-                .unwrap()
-        else {
-            panic!("expected ContactAdded");
-        };
-        ack_task.await.unwrap();
-        assert_eq!(
-            summary.group_state,
-            Some(crate::daemon::commands::MlsGroupStateLabel::Active),
-            "add must report Active when the acknowledgement arrived before the wait"
-        );
-
-        let send = execute_command(
-            handle_b,
-            Command::SendMessage {
-                contact: summary.pubkey,
-                kind: Kind::Text { body: "hi".into() },
-            },
-        )
-        .await;
-        assert!(
-            matches!(send, Ok(CommandResult::MessageSent { .. })),
-            "send must succeed after an early acknowledgement, got {send:?}"
-        );
+        .expect("wait must return at once when the pending row is already gone")
+        .expect("wait_for_welcome_ack");
     }
 }
