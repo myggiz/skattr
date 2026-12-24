@@ -100,6 +100,11 @@ enum Command {
         qr: bool,
     },
     /// Consume an invite link to add a contact.
+    ///
+    /// After the contact is stored, waits up to 15 seconds for the peer to
+    /// acknowledge first contact so an immediate send can succeed. If the
+    /// acknowledgement does not arrive in that time, add still succeeds and
+    /// the contact stays pending.
     Add {
         /// `skattr://invite/v1#…` URL.
         link: String,

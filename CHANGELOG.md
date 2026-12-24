@@ -18,6 +18,14 @@ accumulate here and are stamped with a date when a build is cut._
 
 ### Fixed
 
+- **The first send after adding a contact no longer fails as "not connected
+  yet"** (#280). `skattr add` used to return as soon as the contact was
+  stored, while the peer still had to acknowledge the first-contact Welcome.
+  A send in that window was rejected. Add now waits up to 15 seconds for
+  that acknowledgement. If it arrives, add reports the contact as active
+  and a following send works. If it does not, add still succeeds and the
+  contact stays pending, as before.
+
 - **Messages that could not be sent now say so** (#227, #228, #229). A message
   queued while your contact was unreachable could sit showing a "pending" clock
   indefinitely — in one case for 23 hours — and only moved when the contact
