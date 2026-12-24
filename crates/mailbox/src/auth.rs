@@ -144,10 +144,11 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     use rand::rngs::OsRng;
     use rand::RngCore;
+    use zeroize::Zeroizing;
 
     fn signing_key() -> SigningKey {
-        let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(bytes.as_mut());
         SigningKey::from_bytes(&bytes)
     }
 

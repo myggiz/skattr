@@ -26,6 +26,7 @@ use tokio_util::codec::Framed;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::{Layer, Registry};
+use zeroize::Zeroizing;
 
 #[derive(Default, Clone)]
 struct Capture(Arc<Mutex<Vec<String>>>);
@@ -75,8 +76,8 @@ async fn no_full_hash_or_pubkey_at_info_level() {
         .unwrap();
     let _ = framed.next().await.unwrap().unwrap();
 
-    let mut secret = [0u8; 32];
-    OsRng.fill_bytes(&mut secret);
+    let mut secret = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(secret.as_mut());
     let sk = SigningKey::from_bytes(&secret);
     let pk: [u8; 32] = sk.verifying_key().to_bytes();
     let id_hash: [u8; 32] = Sha256::digest(pk).into();

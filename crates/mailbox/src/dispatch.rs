@@ -242,6 +242,7 @@ mod tests {
     use rand::RngCore;
     use sha2::Digest;
     use skattr_core::mailbox::protocol::ErrorCode;
+    use zeroize::Zeroizing;
 
     use crate::auth::Challenges;
     use crate::codec::MailboxFrame;
@@ -361,8 +362,8 @@ mod tests {
     }
 
     fn signing_key() -> SigningKey {
-        let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(bytes.as_mut());
         SigningKey::from_bytes(&bytes)
     }
 

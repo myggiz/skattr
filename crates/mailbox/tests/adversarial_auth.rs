@@ -19,6 +19,7 @@ use skattr_mailbox::policy::Policy;
 use skattr_mailbox::server::MailboxServer;
 use skattr_mailbox::store::Store;
 use tokio_util::codec::Framed;
+use zeroize::Zeroizing;
 
 async fn spawn_server() -> (
     Framed<tokio::io::DuplexStream, MailboxFrameCodec>,
@@ -32,8 +33,8 @@ async fn spawn_server() -> (
 }
 
 fn signing_key() -> SigningKey {
-    let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(bytes.as_mut());
     SigningKey::from_bytes(&bytes)
 }
 
