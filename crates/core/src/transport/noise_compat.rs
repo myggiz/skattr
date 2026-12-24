@@ -55,9 +55,10 @@ fn build_state(
     let secret = identity.noise_static_secret();
     let mut builder = snow::Builder::new(params)
         .local_private_key(secret.as_ref())
+        .unwrap()
         .fixed_ephemeral_key_for_testing_only(ephemeral);
     if let Some(pk) = remote {
-        builder = builder.remote_public_key(pk);
+        builder = builder.remote_public_key(pk).unwrap();
     }
     if initiator {
         builder.build_initiator().unwrap()

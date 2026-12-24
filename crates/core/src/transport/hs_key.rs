@@ -116,7 +116,7 @@ fn load(path: &Path, seed: &Seed) -> Result<HsSecretBytes> {
     let key = derive_storage_key(seed)?;
     let passphrase = age::secrecy::SecretString::from(hex::encode(key.as_ref()));
 
-    // age 0.11: Decryptor is no longer an enum; use scrypt::Identity as the
+    // Decryptor is not an enum; use scrypt::Identity as the
     // identity and pass it via an iterator to decrypt().
     let decryptor = age::Decryptor::new_buffered(&ciphertext[..]).map_err(|e| {
         CoreError::Transport(TransportErrorKind::Other(format!("age decryptor: {e}")))

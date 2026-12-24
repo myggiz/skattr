@@ -143,6 +143,13 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use rand::rngs::OsRng;
+    use rand::RngCore;
+
+    fn signing_key() -> SigningKey {
+        let mut bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut bytes);
+        SigningKey::from_bytes(&bytes)
+    }
 
     fn signed_input(nonce: [u8; 32], op: u8, payload_hash: [u8; 32], sk: &SigningKey) -> [u8; 64] {
         let input = signing_input(&nonce, op, &payload_hash);
@@ -151,7 +158,7 @@ mod tests {
 
     #[test]
     fn verify_happy_path_consumes_nonce() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = signing_key();
         let pk: [u8; 32] = sk.verifying_key().to_bytes();
         let id_hash: [u8; 32] = Sha256::digest(pk).into();
 
@@ -167,7 +174,7 @@ mod tests {
 
     #[test]
     fn replay_after_consume_fails_nonce_expired() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = signing_key();
         let pk: [u8; 32] = sk.verifying_key().to_bytes();
         let id_hash: [u8; 32] = Sha256::digest(pk).into();
         let mut c = Challenges::default();
@@ -187,7 +194,7 @@ mod tests {
 
     #[test]
     fn nonce_expires_after_ttl() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = signing_key();
         let pk: [u8; 32] = sk.verifying_key().to_bytes();
         let id_hash: [u8; 32] = Sha256::digest(pk).into();
         let mut c = Challenges::default();
@@ -212,7 +219,7 @@ mod tests {
 
     #[test]
     fn hash_mismatch_rejected() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = signing_key();
         let pk: [u8; 32] = sk.verifying_key().to_bytes();
         let mut c = Challenges::default();
         let nonce = c.issue([0xFF; 32], 100); // wrong identity hash bound to nonce
@@ -228,8 +235,8 @@ mod tests {
 
     #[test]
     fn signed_by_wrong_key_rejected() {
-        let real = SigningKey::generate(&mut OsRng);
-        let attacker = SigningKey::generate(&mut OsRng);
+        let real = signing_key();
+        let attacker = signing_key();
         let real_pk: [u8; 32] = real.verifying_key().to_bytes();
         let id_hash: [u8; 32] = Sha256::digest(real_pk).into();
         let mut c = Challenges::default();
@@ -249,7 +256,7 @@ mod tests {
     #[test]
     fn cross_op_signature_rejected() {
         // Sign for FETCH op_byte, present as DELETE — must not verify.
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = signing_key();
         let pk: [u8; 32] = sk.verifying_key().to_bytes();
         let id_hash: [u8; 32] = Sha256::digest(pk).into();
         let mut c = Challenges::default();

@@ -47,8 +47,8 @@ futures = "0.3"
 async-trait = "0.1"
 
 # Crypto
-ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
-x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 chacha20poly1305 = "0.10"
 argon2 = "0.5"
 hkdf = "0.12"
@@ -73,7 +73,7 @@ hex = "0.4"
 # tor-dirmgr 0.49 accepts rusqlite >=0.36,<0.43. 0.42 is the newest
 # release inside that range (libsqlite3-sys 0.40, bundled SQLite 3.54.1).
 rusqlite = { version = "0.42", features = ["bundled"] }
-age = { version = "0.11", features = ["armor"] }
+age = { version = "0.13", features = ["armor"] }
 tar = "0.4"
 flate2 = "1"
 
@@ -104,7 +104,7 @@ tor-rtcompat = { version = "0.49", features = ["tokio", "rustls"] }
 # off so this does not pull aws-lc-rs, which needs CMake and NASM on
 # Windows. ring is already built for the rest of the tree.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-snow = { version = "0.9", features = ["default-resolver"] }
+snow = { version = "0.10.3", features = ["default-resolver"] }
 
 # MLS — OpenMLS 0.8.x ecosystem.
 openmls = "0.8"

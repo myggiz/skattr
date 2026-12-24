@@ -93,12 +93,16 @@ fn build_handshake(
     let pattern = pattern_for(invite_psk);
     let params: snow::params::NoiseParams = pattern.parse().map_err(|e| map_snow("builder", e))?;
     let secret = identity.noise_static_secret();
-    let mut builder = snow::Builder::new(params).local_private_key(secret.as_ref());
+    let mut builder = snow::Builder::new(params)
+        .local_private_key(secret.as_ref())
+        .map_err(|e| map_snow("builder", e))?;
     if let Some(rs) = remote_static {
-        builder = builder.remote_public_key(rs);
+        builder = builder
+            .remote_public_key(rs)
+            .map_err(|e| map_snow("builder", e))?;
     }
     if let Some(psk) = invite_psk {
-        builder = builder.psk(3, psk);
+        builder = builder.psk(3, psk).map_err(|e| map_snow("builder", e))?;
     }
     let state = if initiator {
         builder.build_initiator()

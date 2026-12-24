@@ -10,6 +10,7 @@ use std::sync::Arc;
 use ed25519_dalek::{Signer, SigningKey};
 use futures::{SinkExt, StreamExt};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use skattr_core::mailbox::protocol::{Challenge, ErrorCode, Fetch, PROTOCOL_VERSION};
 use skattr_mailbox::auth::{payload_digest, AUTH_DOMAIN, OP_BYTE_FETCH};
@@ -28,6 +29,12 @@ async fn spawn_server() -> (
     let mb = MailboxServer::new(store, Policy::recommended());
     let handle = tokio::spawn(async move { mb.accept_loop(server).await });
     (Framed::new(client, MailboxFrameCodec::new()), handle)
+}
+
+fn signing_key() -> SigningKey {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    SigningKey::from_bytes(&bytes)
 }
 
 fn build_signed_fetch(sk: &SigningKey, nonce: [u8; 32]) -> Fetch {
@@ -71,7 +78,7 @@ async fn issue_nonce(
 #[tokio::test]
 async fn hash_mismatch_rejected() {
     let (mut framed, handle) = spawn_server().await;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = signing_key();
     // Bind nonce to a totally unrelated identity hash.
     let nonce = issue_nonce(&mut framed, [0xFF; 32]).await;
     let fetch = build_signed_fetch(&sk, nonce);
@@ -89,7 +96,7 @@ async fn hash_mismatch_rejected() {
 #[tokio::test]
 async fn invalid_signature_rejected() {
     let (mut framed, handle) = spawn_server().await;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = signing_key();
     let pk: [u8; 32] = sk.verifying_key().to_bytes();
     let id_hash: [u8; 32] = Sha256::digest(pk).into();
     let nonce = issue_nonce(&mut framed, id_hash).await;
@@ -109,7 +116,7 @@ async fn invalid_signature_rejected() {
 #[tokio::test]
 async fn nonce_replay_rejected() {
     let (mut framed, handle) = spawn_server().await;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = signing_key();
     let pk: [u8; 32] = sk.verifying_key().to_bytes();
     let id_hash: [u8; 32] = Sha256::digest(pk).into();
     let nonce = issue_nonce(&mut framed, id_hash).await;
