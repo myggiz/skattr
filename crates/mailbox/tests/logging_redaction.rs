@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use ed25519_dalek::SigningKey;
 use futures::{SinkExt, StreamExt};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use skattr_core::mailbox::protocol::{Challenge, Deposit, PROTOCOL_VERSION};
 use skattr_mailbox::codec::{MailboxFrame, MailboxFrameCodec};
@@ -25,6 +26,7 @@ use tokio_util::codec::Framed;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::{Layer, Registry};
+use zeroize::Zeroizing;
 
 #[derive(Default, Clone)]
 struct Capture(Arc<Mutex<Vec<String>>>);
@@ -74,7 +76,9 @@ async fn no_full_hash_or_pubkey_at_info_level() {
         .unwrap();
     let _ = framed.next().await.unwrap().unwrap();
 
-    let sk = SigningKey::generate(&mut OsRng);
+    let mut secret = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(secret.as_mut());
+    let sk = SigningKey::from_bytes(&secret);
     let pk: [u8; 32] = sk.verifying_key().to_bytes();
     let id_hash: [u8; 32] = Sha256::digest(pk).into();
     framed

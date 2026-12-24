@@ -240,7 +240,7 @@ impl fmt::Debug for IdentityKey {
 /// handshake dial) rather than converting raw bytes everywhere.
 pub(crate) fn ed25519_pub_to_x25519(pk: &VerifyingKey) -> [u8; 32] {
     // `VerifyingKey::to_montgomery()` is stable public API in
-    // ed25519-dalek 2.x and internally calls the curve25519-dalek
+    // ed25519-dalek 3.x and internally calls the curve25519-dalek
     // birational map. `MontgomeryPoint::to_bytes()` yields the
     // little-endian U coordinate — exactly what Noise expects.
     pk.to_montgomery().to_bytes()

@@ -239,8 +239,10 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use rand::rngs::OsRng;
+    use rand::RngCore;
     use sha2::Digest;
     use skattr_core::mailbox::protocol::ErrorCode;
+    use zeroize::Zeroizing;
 
     use crate::auth::Challenges;
     use crate::codec::MailboxFrame;
@@ -359,6 +361,12 @@ mod tests {
         assert!(matches!(resp, MailboxFrame::ChallengeNonce(_)));
     }
 
+    fn signing_key() -> SigningKey {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(bytes.as_mut());
+        SigningKey::from_bytes(&bytes)
+    }
+
     fn build_signed_fetch(sk: &SigningKey, nonce: [u8; 32]) -> Fetch {
         let pk: [u8; 32] = sk.verifying_key().to_bytes();
         // Compute digest the same way handle_fetch does — positional
@@ -377,7 +385,7 @@ mod tests {
     #[test]
     fn fetch_happy_path_returns_pending_deposits() {
         let (store, policy, chal, conn, global) = fixture();
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = signing_key();
         let pk: [u8; 32] = sk.verifying_key().to_bytes();
         let id_hash: [u8; 32] = sha2::Sha256::digest(pk).into();
         // Pre-deposit something for the recipient.
@@ -414,7 +422,7 @@ mod tests {
     #[test]
     fn fetch_invalid_signature_rejected() {
         let (store, policy, chal, conn, global) = fixture();
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = signing_key();
         let pk: [u8; 32] = sk.verifying_key().to_bytes();
         let id_hash: [u8; 32] = sha2::Sha256::digest(pk).into();
         let nonce = chal.lock().unwrap().issue(id_hash, 200);
@@ -435,7 +443,7 @@ mod tests {
     fn delete_rejects_oversize_id_list() {
         let (store, mut policy, chal, conn, global) = fixture();
         policy.max_delete_ids = 2;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = signing_key();
         let pk: [u8; 32] = sk.verifying_key().to_bytes();
         let id_hash: [u8; 32] = sha2::Sha256::digest(pk).into();
         let nonce = chal.lock().unwrap().issue(id_hash, 200);

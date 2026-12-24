@@ -11,6 +11,11 @@ accumulate here and are stamped with a date when a build is cut._
 
 ### Security
 
+- Direct crypto crates updated: `ed25519-dalek` and `x25519-dalek` 2 to 3,
+  `snow` 0.9.7 to 0.10.3, and `age` 0.11.2 to 0.13.0. Wire and on-disk
+  formats are unchanged. OpenMLS still pulls the dalek 2 line, so
+  RUSTSEC-2026-0620 stays ignored until that later bump. (#275)
+
 - Bundled SQLite updated to 3.54.1 (`rusqlite` 0.38 → 0.42), fixing
   CVE-2026-119375 / RUSTSEC-2026-0459. The issue needed a crafted database
   and `-wal` file pair in the app's state directory, so it required local

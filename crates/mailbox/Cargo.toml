@@ -63,6 +63,7 @@ proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 tempfile = { workspace = true }
 rand_chacha = "0.3"
+zeroize = { workspace = true }
 
 [features]
 default = ["bin"]
